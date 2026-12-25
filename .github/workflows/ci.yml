@@ -38,6 +38,12 @@ jobs:
           # separately); the test harness picks it up from the venv.
           backend/.venv/bin/python -m pip install clang-format==18.1.8
 
+      # Match the runtime JDK: google-java-format uses javac internals.
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - name: Install the classic-language formatters
         # so the classic + version-axis tests actually run (not skip). Rust
         # (rustfmt) and Java come preinstalled on the runner; add the rest.
