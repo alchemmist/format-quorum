@@ -40,16 +40,22 @@ jobs:
             ghcr.io/alchemmist/format-quorum:latest
             ghcr.io/alchemmist/format-quorum:${{ github.sha }}
 
-      - name: Mirror the exact GHCR image to Harbor in 8 MiB chunks
+      - name: Mirror the exact GHCR image to Harbor with bounded retries
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           set -euo pipefail
           registry=harbor.socrat.alchemmist.xyz
           target="$registry/format-quorum/format-quorum"
-          # Large single PUTs hit the registry proxy timeout.
-          regctl registry set "$registry" --blob-max 8388608 --blob-chunk 8388608
-          regctl image copy "ghcr.io/alchemmist/format-quorum@${DIGEST:?}" "$target:$GITHUB_SHA"
+          # Slow connections can drop mid-layer. Reuse completed blobs on retry.
+          regctl registry set "$registry" --blob-max 1048576 --blob-chunk 1048576 --req-concurrent 2
+          for attempt in 1 2 3; do
+            if regctl image copy "ghcr.io/alchemmist/format-quorum@${DIGEST:?}" "$target:$GITHUB_SHA"; then
+              break
+            fi
+            if (( attempt == 3 )); then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
           test "$(regctl image digest "$target:$GITHUB_SHA")" = "$DIGEST"
           regctl image copy "$target@$DIGEST" "$target:latest"
           test "$(regctl image digest "$target:latest")" = "$DIGEST"
