@@ -124,3 +124,19 @@ def test_definition_persists(appctx):
     _create(appctx, language, "persistme", _base_binary_bytes(appctx, language))
     saved = {d["id"] for d in appctx.main.custom_formatters.list()}
     assert "cf-persistme" in saved
+
+
+def test_custom_default_and_clean_recreation(appctx):
+    _enable(appctx)
+    c = appctx.client
+    blob = _base_binary_bytes(appctx, 'python')
+    cfg = '/api/config/cf-demo'
+    for version, width in [('v2', 104), ('v10', 111)]:
+        text = f'line-length = {width}\n'
+        result = _create(appctx, 'python', 'demo', blob, version=version, config=text)
+        assert result.json()['default'] == version
+        assert c.get(cfg).json()['content'] == c.get(cfg + '?version=' + version).json()['content'] == text
+    assert c.delete('/api/custom-formatters/cf-demo').status_code == 200
+    assert _create(appctx, 'python', 'demo', blob, version='v10').status_code == 200
+    assert c.get(cfg).json()['content'] != text
+    assert list((appctx.main.configs.dir / 'archive').glob('*/cf-demo@v10.json'))

@@ -38,13 +38,13 @@ that resets the git-backed file.
 from __future__ import annotations
 
 import difflib
-import json
+import uuid
 import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from persistence import atomic_write_json, atomic_write_text
+from persistence import atomic_write_json, atomic_write_text, Conflict, StorageError, read_json
 
 
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*$")
@@ -70,12 +70,32 @@ class ConfigStore:
 
     def _load(self, key: str) -> dict:
         path = self._hist_path(key)
-        if path.exists():
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                pass
-        return {"base": None, "versions": []}
+        absent = object()
+        data = read_json(path, missing=absent)
+        if data is absent:
+            return {"base": None, "versions": []}
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("base"), str)
+            or not isinstance(data.get("versions"), list)
+            or any(
+                not isinstance(v, dict)
+                or v.get("seq") != i
+                or not isinstance(v.get("content"), str)
+                for i, v in enumerate(data["versions"], 1)
+            )
+        ):
+            raise StorageError(f"Invalid configuration history: {path.name}")
+        return data
+
+    def archive(self, formatter: str) -> None:
+        """Keep removed custom histories recoverable without reusing them."""
+        with self._lock:
+            root = self.dir / "archive" / uuid.uuid4().hex
+            root.mkdir(parents=True)
+            for path in [self._hist_path(formatter), *self.dir.glob(f"{formatter}@*.json")]:
+                if path.exists():
+                    path.rename(root / path.name)
 
     def _save(self, key: str, data: dict) -> None:
         atomic_write_json(self._hist_path(key), data)
@@ -117,7 +137,7 @@ class ConfigStore:
                 base = ""
             data["base"] = base
             self._save(key, data)
-        self._materialize(key)
+            self._materialize(key)
         return True
 
     def drop(self, key: str) -> bool:
@@ -144,9 +164,12 @@ class ConfigStore:
 
     # ── reads ────────────────────────────────────────────────────────────────
     def current(self, key: str) -> str:
+        return self.snapshot(key)[0]
+
+    def snapshot(self, key: str) -> tuple[str, int]:
         data = self._load(key)
         versions = data.get("versions") or []
-        return versions[-1]["content"] if versions else (data.get("base") or "")
+        return (versions[-1]["content"] if versions else (data.get("base") or "")), len(versions)
 
     def head_seq(self, key: str) -> int:
         return len(self._load(key).get("versions") or [])
@@ -178,18 +201,34 @@ class ConfigStore:
         return None
 
     # ── writes ───────────────────────────────────────────────────────────────
-    def record(self, key: str, content: str, author: str = "", message: str = "") -> dict:
+    def record(
+        self,
+        key: str,
+        content: str,
+        author: str = "",
+        message: str = "",
+        *,
+        expected_seq: int | None = None,
+    ) -> dict:
         """Append a new version. No-op (returns ``unchanged``) if the content
         matches the current config, so re-publishing an identical config doesn't
         litter the history."""
         with self._lock:
             data = self._load(key)
-            prev = self.current(key)
-            seq = len(data.get("versions") or [])
+            seq = len(data["versions"])
+            if data["base"] is None:
+                data["base"] = ""
+            prev = data["versions"][-1]["content"] if seq else data["base"]
             if content == prev:
+                self._materialize(key)
                 return {"unchanged": True, "seq": seq}
+            if expected_seq is not None and expected_seq != seq:
+                raise Conflict(
+                    f"{key} changed from v{expected_seq} to v{seq}; review the new history before publishing"
+                )
             patch = "".join(
-                difflib.unified_diff(
+                line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                for line in difflib.unified_diff(
                     prev.splitlines(keepends=True),
                     content.splitlines(keepends=True),
                     fromfile=f"{key}@v{seq}",
@@ -216,6 +255,8 @@ class ConfigStore:
         if target is None:
             return None
         return self.record(
-            key, target, author=author or "rollback",
+            key,
+            target,
+            author=author or "rollback",
             message=message or f"rollback to v{seq}",
         )

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Icon, Spin, Text } from '@gravity-ui/uikit'
 import { ArrowRotateLeft, Check, Minus, StarFill, Xmark } from '@gravity-ui/icons'
-import { draftCreatedShadows } from './draftStore'
+import { useRequest } from './useRequest'
+import { draftCreatedShadows, fetchCases, useDraft } from './draftStore'
 import { ShadowLabel } from './ShadowLabel'
 import CodeMirrorEditor, { type Language } from './CodeMirrorEditor'
 import { formatterById } from './formatters'
@@ -9,12 +10,15 @@ import { computeDiff } from './useDiff'
 
 interface Cell {
   status: 'pass' | 'fail' | 'muted'
+  actual: string
+  error: string | null
   passed: boolean
 }
 
 interface Row {
   id: string
   name: string
+  expected: string
   muted: boolean
   cells: Record<string, Cell | null>
   muted_passes_somewhere: boolean
@@ -45,6 +49,7 @@ interface Props {
 
 function cellContent(cell: Cell | null, muted: boolean) {
   if (!cell) return <span className="matrix-na">·</span>
+  if (cell.error) return <span className="matrix-ic fail" title={cell.error}>!</span>
   if (muted) {
     return cell.passed ? (
       <span className="matrix-ic surprise" title="muted — but passes on this version">
@@ -79,92 +84,49 @@ export default function MatrixDrawer({ open, language, formatter, onClose, onPic
   const [data, setData] = useState<Matrix | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // test inputs/expected, fetched so a cell click can recompute & diff the output
-  const [testMap, setTestMap] = useState<Record<string, { input: string; expected: string }>>({})
   const [cell, setCell] = useState<CellView | null>(null)
-  const [cellLoading, setCellLoading] = useState(false)
-
+  const request = useRequest()
+  const drafts = useDraft()
   const run = useCallback(async () => {
+    const signal = request.start()
     setLoading(true)
     setError(null)
+    setCell(null)
+    setData(null)
     try {
-      // send locally-created (unpublished) shadows so they get matrix columns too;
-      // tag them with the current formatter (the matrix is built for it)
-      const shadows = draftCreatedShadows().map((s) => ({
-        id: s.id,
-        base: s.base,
-        name: s.name,
-        content: s.content,
-        formatter,
-      }))
+      const cases = await fetchCases(language, signal)
+      const shadows = draftCreatedShadows(formatter)
+      const prefix = `${formatter}@`
+      const overrides = Object.fromEntries(Object.entries(drafts.configs)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, text]) => [key.slice(prefix.length), text]))
       const res = await fetch('/api/tests/matrix', {
-        method: 'POST',
+        method: 'POST', signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language, formatter, shadows }),
+        body: JSON.stringify({ language, formatter, shadows, cases, overrides, hidden_shadows: drafts.shadowsDeleted }),
       })
       const d = await res.json()
-      if (!res.ok) {
-        setError(d.error ?? 'Failed to build the matrix')
-        return
-      }
+      if (signal.aborted) return
+      if (!res.ok) throw new Error(d.error ?? 'Failed to build the matrix')
       setData(d)
     } catch (e) {
-      setError(String(e))
+      if (!signal.aborted) setError(String(e))
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [language, formatter])
+  }, [language, formatter, request, drafts])
 
-  // (re)build the matrix when opened, or when the language/formatter changes
   useEffect(() => {
     if (open) run()
-    else setData(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, language, formatter])
+    return request.cancel
+  }, [open, run, request])
 
-  // test inputs/expected for the cell-diff popup
-  useEffect(() => {
-    if (!open) return
-    fetch('/api/tests')
-      .then((r) => r.json())
-      .then((rows: { id: string; input: string; expected: string }[]) => {
-        const m: Record<string, { input: string; expected: string }> = {}
-        for (const t of rows) m[t.id] = { input: t.input, expected: t.expected }
-        setTestMap(m)
-      })
-      .catch(() => {})
-  }, [open])
-
-  // click a cell → recompute that test on that column's config and show the diff
-  const openCell = useCallback(
-    async (row: Row, col: string) => {
-      const t = testMap[row.id]
-      if (!t) return
-      setCell({ name: row.name, col, desired: t.expected, actual: '', error: null })
-      setCellLoading(true)
-      try {
-        const sh = draftCreatedShadows().find((s) => s.id === col)
-        // match the matrix run exactly: a draft shadow runs its base binary with
-        // its draft config; a real version / published shadow is resolved by id
-        const body = sh
-          ? { code: t.input, language, formatter, version: sh.base, config: sh.content }
-          : { code: t.input, language, formatter, version: col }
-        const res = await fetch('/api/format', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-        const d = await res.json()
-        if (!res.ok) setCell((c) => (c ? { ...c, error: d.error ?? 'format failed' } : c))
-        else setCell((c) => (c ? { ...c, actual: d.formatted } : c))
-      } catch (e) {
-        setCell((c) => (c ? { ...c, error: String(e) } : c))
-      } finally {
-        setCellLoading(false)
-      }
-    },
-    [testMap, language, formatter],
-  )
+  // Never recompute on click: the live configuration may since have changed.
+  const openCell = (row: Row, col: string) => {
+    const result = row.cells[col]
+    if (result) setCell({ name: row.name, col, desired: row.expected,
+      actual: result.actual, error: result.error })
+  }
 
   // Escape closes the cell-diff popup
   useEffect(() => {
@@ -308,10 +270,6 @@ export default function MatrixDrawer({ open, language, formatter, onClose, onPic
             </div>
             {cell.error ? (
               <Text color="danger">{cell.error}</Text>
-            ) : cellLoading ? (
-              <div className="matrix-loading">
-                <Spin size="m" />
-              </div>
             ) : (
               <div className="cell-diff-panes">
                 <div className="cell-diff-pane">

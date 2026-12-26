@@ -27,10 +27,10 @@ podman compose up -d --build --force-recreate
 ```bash
 cd backend
 python3 -m venv .venv
-./.venv/bin/pip install -r requirements.txt
+./.venv/bin/pip install -r requirements-dev.txt clang-format==18.1.8
 
 cd ../app
-npm install
+npm ci
 npm run dev
 ```
 

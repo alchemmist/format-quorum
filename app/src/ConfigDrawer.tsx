@@ -7,6 +7,8 @@ import { useFormatters, formatterById, resolveFormatter } from './formatters'
 import { languageLabel } from './languages'
 import {
   draftConfig,
+  fetchCases,
+  getDraft,
   setConfigDraft,
   configKey,
   addDraftShadow,
@@ -15,7 +17,7 @@ import {
   useShadows,
   type ShadowMeta,
 } from './draftStore'
-import type { TestCase } from './types'
+import { useRequest } from './useRequest'
 
 interface Props {
   open: boolean
@@ -36,6 +38,8 @@ const configSyntaxOf = (fid: string): Language =>
   formatterById(fid)?.config?.syntax ?? 'text'
 
 interface Impact {
+  total: number
+  errors: string[]
   nowPass: string[] // were failing on the live config, pass on this draft
   nowFail: string[] // were passing on the live config, fail on this draft
   mutedWouldPass: string[] // muted tests that would pass on this draft (could un-mute)
@@ -72,8 +76,6 @@ function PatchView({ patch }: { patch: string }) {
   )
 }
 
-const norm = (s: string) => s.replace(/\r\n/g, '\n').replace(/\n+$/, '')
-
 export default function ConfigDrawer({
   open,
   initialFormatter,
@@ -85,10 +87,10 @@ export default function ConfigDrawer({
   const [formatterId, setFormatterId] = useState<string>(
     () => resolveFormatter(initialFormatter)?.id ?? initialFormatter,
   )
-  // clang-format version (or shadow id) whose config we're editing (cpp only)
+  // Version or shadow belonging to the currently selected formatter.
   const [versions, setVersions] = useState<string[]>([])
   const [serverShadows, setServerShadows] = useState<ShadowMeta[]>([])
-  const shadows = useShadows(serverShadows)
+  const shadows = useShadows(serverShadows, formatterId)
   // every formatter that has a config is selectable in the formatter dropdown,
   // grouped by language (a flat tab strip wouldn't fit dozens of languages)
   const configTabs = useFormatters().filter((f) => f.config)
@@ -98,7 +100,13 @@ export default function ConfigDrawer({
     return Object.entries(by)
   }, [configTabs])
   const [version, setVersion] = useState<string | undefined>(initialVersion)
+  const editorKey = configKey(formatterId, version)
+  const [loaded, setLoaded] = useState<{ key: string; head: number } | null>(null)
+  const ready = !!loaded && loaded.key === editorKey
+  const impactRequest = useRequest()
+  const historyRequest = useRequest()
   const [content, setContent] = useState('')
+  const [original, setOriginal] = useState('')
   const [serverContent, setServerContent] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -176,19 +184,27 @@ export default function ConfigDrawer({
       setServerShadows([])
       return
     }
-    fetch(`/api/formatters/${formatterId}/versions`)
+    const controller = new AbortController()
+    const { signal } = controller
+    setVersions([])
+    setServerShadows([])
+    fetch(`/api/formatters/${formatterId}/versions`, { signal })
       .then((r) => r.json())
       .then((d) => {
+        if (signal.aborted) return
         setVersions(d.versions ?? [])
         setServerShadows(d.shadows ?? [])
         setVersion((prev) => prev ?? d.default ?? (d.versions ?? [])[0])
       })
-      .catch(() => {})
+      .catch((e) => { if (!signal.aborted) setError(String(e)) })
+    return () => controller.abort()
   }, [open, formatterId])
 
-  // the cpp config is per-version, so loading depends on the selected version
+  // Loading depends on the selected version, including published shadows.
   const load = useCallback(
-    async (which: string, ver: string | undefined) => {
+    async (which: string, ver: string | undefined, signal: AbortSignal) => {
+      setLoaded(null)
+      setContent('')
       setLoading(true)
       setError(null)
       setSaved(false)
@@ -197,22 +213,31 @@ export default function ConfigDrawer({
         // a *draft* (unpublished) shadow isn't on the server — show its base
         // version's config as the baseline, its draft text as the content
         const sh = isVersioned(which) ? draftShadow(ver) : undefined
-        const fetchVer = sh ? sh.base : ver
+        const fetchVer = sh?.formatter === which ? sh.base : ver
         const q = isVersioned(which) && fetchVer ? `?version=${encodeURIComponent(fetchVer)}` : ''
-        const res = await fetch(`/api/config/${which}${q}`)
+        const res = await fetch(`/api/config/${which}${q}`, { signal })
         const data = await res.json()
+        if (signal.aborted) return
         if (!res.ok) {
           setError(data.error ?? 'Failed to load config')
           return
         }
         setServerContent(data.content)
         // show the local draft for this (lang, version) if there is one
-        const drafted = draftConfig(configKey(which, ver))
-        setContent(drafted !== undefined ? drafted : data.content)
+        const key = configKey(which, ver)
+        if (!key) return
+        setLoaded({ key, head: data.head })
+        const drafted = draftConfig(key)
+        const previous = getDraft().heads[key]
+        if (drafted !== undefined && previous !== undefined && previous !== data.head) {
+          setError('Published version changed. Review History and save again to rebase your draft.')
+        }
+        setOriginal(drafted ?? data.content)
+        setContent(drafted ?? data.content)
       } catch (e) {
-        setError(String(e))
+        if (!signal.aborted) setError(String(e))
       } finally {
-        setLoading(false)
+        if (!signal.aborted) setLoading(false)
       }
     },
     [],
@@ -220,13 +245,26 @@ export default function ConfigDrawer({
 
   useEffect(() => {
     // wait for a concrete version before loading a versioned formatter's config
-    if (open && !(isVersioned(formatterId) && version === undefined)) load(formatterId, version)
-  }, [open, formatterId, version, load])
+    const controller = new AbortController()
+    setChecking(false)
+    setShowHistory(false)
+    setShadowFormOpen(false)
+    if (open && !(isVersioned(formatterId) && version === undefined)) {
+      load(formatterId, version, controller.signal)
+    }
+    return () => {
+      controller.abort()
+      impactRequest.cancel()
+      historyRequest.cancel()
+    }
+  }, [open, formatterId, version, load, impactRequest, historyRequest])
 
   const onChange = useCallback((next: string) => {
+    impactRequest.cancel()
+    setChecking(false)
     setContent(next)
     setImpact(null) // any edit invalidates a previous impact check
-  }, [])
+  }, [impactRequest])
 
   const save = useCallback(() => {
     setError(null)
@@ -236,28 +274,41 @@ export default function ConfigDrawer({
       setError('Pick a version first')
       return
     }
-    setConfigDraft(key, content)
+    if (!ready) return false
+    const local = draftConfig(key) ?? serverContent
+    if (local !== original && local !== content &&
+      !window.confirm('Another tab changed this draft. Replace its text with yours?')) return false
+    const previous = getDraft().heads[key]
+    if (previous !== undefined && previous !== loaded.head &&
+      !window.confirm('The published version changed. Rebase this draft on the current version?')) return false
+    setConfigDraft(key, content, loaded.head)
+    setOriginal(content)
     setSaved(true)
     onSaved?.()
     window.setTimeout(() => setSaved(false), 2000)
-  }, [formatterId, version, content, onSaved])
+    return true
+  }, [formatterId, version, content, onSaved, ready, loaded, original, serverContent])
 
   // store the current edits as a new shadow config (local draft) and switch to it
   const saveShadow = useCallback(() => {
     const name = shadowName.trim()
     const base = baseOf(version)
-    if (!name || !base) return
+    if (!ready || !name || !base) return
     const id = newShadowId()
-    addDraftShadow({ id, base, name }, content)
+    addDraftShadow({ id, base, name, formatter: formatterId }, content)
     setShadowFormOpen(false)
     setShadowName('')
     setVersion(id) // edit the new shadow from here on
     setShadowSaved(true)
     window.setTimeout(() => setShadowSaved(false), 2000)
     onSaved?.()
-  }, [shadowName, version, content, baseOf, onSaved])
+  }, [shadowName, version, content, baseOf, onSaved, ready, formatterId])
 
-  const changed = content !== serverContent
+  const changed = ready && content !== serverContent
+  const dirty = ready && content !== original
+  const close = useCallback(() => {
+    if (!dirty || save()) onClose()
+  }, [dirty, save, onClose])
 
   // Escape closes the drawer, saving the current edits to the draft first (only
   // if there are any, so an unchanged close doesn't create a phantom draft). If
@@ -278,13 +329,12 @@ export default function ConfigDrawer({
         setShowHistory(false) // Esc out of the history panel back to the editor
         return
       }
-      if (changed) save()
-      onClose()
+      close()
     }
     // capture phase: handle Esc ahead of the focused editor
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, shadowFormOpen, showHistory, changed, save, onClose])
+  }, [open, shadowFormOpen, showHistory, close])
 
   // ── version history ───────────────────────────────────────────────────────
   const cfgQuery =
@@ -292,19 +342,22 @@ export default function ConfigDrawer({
   const isDraftShadow = !!draftShadow(version)
 
   const loadHistory = useCallback(async () => {
+    const signal = historyRequest.start()
     setHistoryLoading(true)
     try {
-      const res = await fetch(`/api/config/${formatterId}/history${cfgQuery}`)
+      const res = await fetch(`/api/config/${formatterId}/history${cfgQuery}`, { signal })
       const data = await res.json()
+      if (signal.aborted) return
+      if (!res.ok) throw new Error(data.error ?? 'Cannot load history')
       // newest first
       setHistory([...(data.versions ?? [])].reverse())
       setHistoryHead(data.head ?? 0)
-    } catch {
-      /* ignore — panel just shows empty */
+    } catch (e) {
+      if (!signal.aborted) setError(String(e))
     } finally {
-      setHistoryLoading(false)
+      if (!signal.aborted) setHistoryLoading(false)
     }
-  }, [formatterId, cfgQuery])
+  }, [formatterId, cfgQuery, historyRequest])
 
   useEffect(() => {
     if (open && showHistory) loadHistory()
@@ -314,84 +367,66 @@ export default function ConfigDrawer({
   // actually roll back on the server — consistent with the draft model)
   const restoreVersion = useCallback(
     async (seq: number) => {
-      const res = await fetch(`/api/config/${formatterId}/history/${seq}${cfgQuery}`)
-      const data = await res.json()
-      if (!res.ok) {
-        setError(data.error ?? 'Failed to load version')
-        return
+      if (!ready) return
+      const signal = historyRequest.start()
+      try {
+        const res = await fetch(`/api/config/${formatterId}/history/${seq}${cfgQuery}`, { signal })
+        const data = await res.json()
+        if (signal.aborted) return
+        if (!res.ok) throw new Error(data.error ?? 'Failed to load version')
+        onChange(data.content)
+        setConfigDraft(loaded.key, data.content, loaded.head)
+        setOriginal(data.content)
+        setShowHistory(false)
+        setSaved(true)
+        window.setTimeout(() => setSaved(false), 2000)
+      } catch (e) {
+        if (!signal.aborted) setError(String(e))
       }
-      const key = configKey(formatterId, version)
-      setContent(data.content)
-      if (key) setConfigDraft(key, data.content)
-      setImpact(null)
-      setShowHistory(false)
-      setSaved(true)
-      window.setTimeout(() => setSaved(false), 2000)
     },
-    [formatterId, version, cfgQuery],
+    [formatterId, cfgQuery, historyRequest, loaded, ready, onChange],
   )
 
-  // run every test of this language against the live config and against this
-  // draft config, and report which tests flip pass/fail.
-  const checkImpact = useCallback(async () => {
+  const checkImpact = async () => {
+    const signal = impactRequest.start()
     setChecking(true)
+    setImpact(null)
     setError(null)
-    const fmt = async (code: string, config?: string): Promise<string | null> => {
-      const res = await fetch('/api/format', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code,
-          formatter: formatterId,
-          // resolve a shadow to its base binary; baseline (no config) uses that
-          // version's published config, candidate uses the edited content
-          ...(isVersioned(formatterId) && baseOf(version) ? { version: baseOf(version) } : {}),
-          ...(config !== undefined ? { config } : {}),
-        }),
-      })
-      const d = await res.json()
-      return res.ok ? (d.formatted as string) : null
-    }
     try {
-      const all: TestCase[] = await (await fetch('/api/tests')).json()
-      const mine = all.filter((t) => t.language === langOf(formatterId))
-      const nowPass: string[] = []
-      const nowFail: string[] = []
-      const mutedWouldPass: string[] = []
-      await Promise.all(
-        mine.map(async (t) => {
-          const [live, drafted] = await Promise.all([fmt(t.input), fmt(t.input, content)])
-          if (live === null || drafted === null) return
-          const passLive = norm(live) === norm(t.expected)
-          const passDraft = norm(drafted) === norm(t.expected)
-          if (t.muted) {
-            // muted tests stay yellow, but a draft that makes one pass means the
-            // mute (an accepted compromise) could be lifted — surface that
-            if (passDraft && !passLive) mutedWouldPass.push(t.name)
-            return
-          }
-          if (!passLive && passDraft) nowPass.push(t.name)
-          else if (passLive && !passDraft) nowFail.push(t.name)
-        }),
-      )
-      setImpact({ nowPass, nowFail, mutedWouldPass })
+      const cases = await fetchCases(langOf(formatterId), signal)
+      const res = await fetch('/api/tests/whatif', {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ formatter: formatterId, cases, config: content,
+          version: isDraftShadow ? baseOf(version) : version }),
+      })
+      const data = await res.json()
+      if (signal.aborted) return
+      if (!res.ok) throw new Error(data.error ?? 'Impact check failed')
+      const errors: string[] = []
+      for (const row of data.results) {
+        if (row.baseline_error || row.patched_error) {
+          errors.push(`${row.name} (${row.baseline_error ? 'live' : 'draft'}): ${row.baseline_error || row.patched_error}`)
+        }
+      }
+      setImpact({ total: data.results.length, errors, nowPass: data.flips.now_pass,
+        nowFail: data.flips.now_fail, mutedWouldPass: data.flips.muted_would_pass })
     } catch (e) {
-      setError(String(e))
+      if (!signal.aborted) setError(String(e))
     } finally {
-      setChecking(false)
+      if (!signal.aborted) setChecking(false)
     }
-  }, [formatterId, version, content, baseOf])
+  }
 
   return (
     <>
-      {open && <div className="drawer-overlay" onClick={onClose} />}
+      {open && <div className="drawer-overlay" onClick={close} />}
       <div className={`config-drawer${open ? ' open' : ''}`}>
         <div className="config-drawer-header">
           {/* pick which formatter's config to edit — one dropdown, grouped by
               language, so it scales to many languages/formatters */}
           <Select
             value={formatterById(formatterId) ? [formatterId] : []}
-            onUpdate={(v) => setFormatterId(v[0])}
+            onUpdate={([id]) => { if (!dirty || save()) setFormatterId(id) }}
             size="s"
             width={240}
             title="Which formatter's config to edit"
@@ -410,7 +445,7 @@ export default function ConfigDrawer({
           {isVersioned(formatterId) && versions.length > 0 && (
             <Select
               value={version ? [version] : []}
-              onUpdate={(v) => setVersion(v[0])}
+              onUpdate={([v]) => { if (!dirty || save()) setVersion(v) }}
               size="s"
               width={110}
               title="Which version's config to edit"
@@ -443,7 +478,7 @@ export default function ConfigDrawer({
                   view="action"
                   size="s"
                   onClick={() => setShadowFormOpen((o) => !o)}
-                  disabled={loading || !version}
+                  disabled={!ready || loading || !version}
                   aria-label="Save as shadow config"
                 >
                   <Icon data={Ghost} size={16} />
@@ -470,7 +505,7 @@ export default function ConfigDrawer({
                       view="action"
                       size="s"
                       onClick={saveShadow}
-                      disabled={!shadowName.trim()}
+                      disabled={!ready || !shadowName.trim()}
                     >
                       Save
                     </Button>
@@ -483,7 +518,7 @@ export default function ConfigDrawer({
             view={showHistory ? 'action' : 'flat'}
             size="s"
             onClick={() => setShowHistory((s) => !s)}
-            disabled={loading || isDraftShadow}
+            disabled={!ready || loading || isDraftShadow}
             title={
               isDraftShadow
                 ? 'History is available once the shadow config is published'
@@ -492,10 +527,10 @@ export default function ConfigDrawer({
           >
             History
           </Button>
-          <Button view="action" size="s" onClick={save} disabled={loading || showHistory}>
+          <Button view="action" size="s" onClick={save} disabled={!ready || loading || showHistory}>
             Save draft
           </Button>
-          <Button view="flat" size="s" onClick={onClose}>
+          <Button view="flat" size="s" onClick={close}>
             ✕
           </Button>
         </div>
@@ -511,6 +546,8 @@ export default function ConfigDrawer({
             <div className="config-drawer-loading">
               <Spin size="m" />
             </div>
+          ) : !ready ? (
+            <Text color="secondary">Select an available configuration.</Text>
           ) : showHistory ? (
             <div className="config-history">
               {historyLoading ? (
@@ -582,7 +619,7 @@ export default function ConfigDrawer({
               view="outlined"
               size="s"
               onClick={checkImpact}
-              disabled={checking || !changed}
+              disabled={!ready || checking || !changed}
               title="Run all tests against the live config and this draft to see what flips"
             >
               {checking ? (
@@ -599,9 +636,14 @@ export default function ConfigDrawer({
                 No changes vs the live config.
               </Text>
             ) : (
-              impact && (
+              impact && impact.errors.length > 0 ? (
+                <details className="impact-errors">
+                  <summary>Incomplete: {impact.total - impact.errors.length}/{impact.total} compared · {impact.errors.length} errors</summary>
+                  {impact.errors.map((message, index) => <pre key={index}>{message}</pre>)}
+                </details>
+              ) : impact && (
                 <Text variant="caption-2">
-                  <span className="impact-pos">+{impact.nowPass.length} fixed</span>
+                  {impact.total} compared · <span className="impact-pos">+{impact.nowPass.length} fixed</span>
                   {' · '}
                   <span className="impact-neg">−{impact.nowFail.length} broken</span>
                   {impact.mutedWouldPass.length > 0 && (

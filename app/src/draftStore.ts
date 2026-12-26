@@ -16,6 +16,7 @@ const JSON_H = { 'Content-Type': 'application/json' }
 // (`base`) but its own config. It appears in the UI as a pseudo-version.
 export interface ShadowMeta {
   id: string // `shadow-<n>`; also the clang_version it's selected as
+  formatter: string
   base: string // the real clang-format version whose binary it runs on
   name: string
 }
@@ -26,6 +27,8 @@ export interface ShadowDraft extends ShadowMeta {
 export interface Draft {
   // overridden config text per config key. The key is `python` or, since cpp
   // configs are per clang-format version, `cpp@<version>` (see configKey()).
+  heads: Record<string, number>
+  deleteRevisions: Record<string, number>
   configs: Record<string, string>
   created: Record<string, TestCase> // draft-only tests (id starts with "draft-")
   updated: Record<string, Partial<TestCase>> // patches to existing server tests
@@ -37,6 +40,8 @@ export interface Draft {
 }
 
 const empty = (): Draft => ({
+  heads: {},
+  deleteRevisions: {},
   configs: {},
   created: {},
   updated: {},
@@ -45,12 +50,17 @@ const empty = (): Draft => ({
   shadowsDeleted: [],
 })
 
+let storageWarning = ''
+let persisted: string | null = null
+let invalid = false
+
 function load(): Draft {
   try {
     const raw = localStorage.getItem(KEY)
+    persisted = raw
     if (!raw) return empty()
     const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty()
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid drafts')
     const value = parsed as Partial<Draft>
     const record = <T>(candidate: unknown): Record<string, T> =>
       typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)
@@ -58,7 +68,9 @@ function load(): Draft {
         : {}
     const strings = (candidate: unknown): string[] =>
       Array.isArray(candidate) ? candidate.filter((item): item is string => typeof item === 'string') : []
-    return {
+    const draft = {
+      heads: record<number>(value.heads),
+      deleteRevisions: record<number>(value.deleteRevisions),
       configs: record<string>(value.configs),
       created: record<TestCase>(value.created),
       updated: record<Partial<TestCase>>(value.updated),
@@ -66,8 +78,15 @@ function load(): Draft {
       shadowsCreated: record<ShadowDraft>(value.shadowsCreated),
       shadowsDeleted: strings(value.shadowsDeleted),
     }
+    if (Object.values(draft.configs).some((text) => typeof text !== 'string') ||
+      Object.values(draft.created).some((test) => !test || typeof test.input !== 'string' || typeof test.expected !== 'string') ||
+      Object.values(draft.shadowsCreated).some((sh) => !sh || typeof sh.content !== 'string')) {
+      throw new Error('Invalid drafts')
+    }
+    return draft
   } catch {
-    /* ignore corrupt drafts */
+    invalid = true
+    storageWarning = 'Local draft storage is unavailable or invalid; export edits before reloading.'
   }
   return empty()
 }
@@ -78,12 +97,30 @@ const listeners = new Set<() => void>()
 function commit(next: Draft) {
   state = next
   try {
-    localStorage.setItem(KEY, JSON.stringify(state))
+    if (invalid) throw new Error('Refusing to overwrite unreadable storage')
+    if (localStorage.getItem(KEY) !== persisted) {
+      storageWarning = 'Another tab changed drafts. This tab is in memory only; copy changes before reloading.'
+    } else {
+      const serialized = JSON.stringify(state)
+      localStorage.setItem(KEY, serialized)
+      persisted = serialized
+      storageWarning = ''
+    }
   } catch {
-    /* storage full / disabled — keep working in-memory */
+    storageWarning = 'Cannot persist drafts. Copy changes before reloading.'
   }
   listeners.forEach((l) => l())
 }
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if ((event.key === KEY || event.key === null) && !storageWarning) {
+      state = load()
+      listeners.forEach((l) => l())
+    }
+  })
+}
+export const useStorageWarning = () => useSyncExternalStore(subscribe, () => storageWarning)
 
 export function subscribe(l: () => void) {
   listeners.add(l)
@@ -104,8 +141,10 @@ export function draftCount(s: Draft = state): number {
   )
 }
 
-let seq = Date.now()
-export const newDraftId = () => `draft-${seq++}`
+// getRandomValues is also available on local HTTP deployments.
+const uniqueId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  (byte) => byte.toString(16).padStart(2, '0')).join('')
+export const newDraftId = () => `draft-${uniqueId()}`
 export const isDraftId = (id: string) => id.startsWith('draft-')
 
 // ── config drafts ───────────────────────────────────────────────────────────
@@ -133,22 +172,26 @@ function shadowIdOfKey(key: string): string | undefined {
   const at = key.indexOf('@')
   if (at < 0) return undefined
   const id = key.slice(at + 1)
-  return state.shadowsCreated[id] ? id : undefined
+  return state.shadowsCreated[id]?.formatter === key.slice(0, at) ? id : undefined
 }
 
-export function setConfigDraft(key: string, content: string) {
+export function setConfigDraft(key: string, content: string, head?: number) {
   const sid = shadowIdOfKey(key)
   if (sid) {
     const sh = state.shadowsCreated[sid]
     commit({ ...state, shadowsCreated: { ...state.shadowsCreated, [sid]: { ...sh, content } } })
     return
   }
-  commit({ ...state, configs: { ...state.configs, [key]: content } })
+  const heads = { ...state.heads }
+  if (head !== undefined) heads[key] = head
+  commit({ ...state, heads, configs: { ...state.configs, [key]: content } })
 }
 export function clearConfigDraft(key: string) {
   const configs = { ...state.configs }
   delete configs[key]
-  commit({ ...state, configs })
+  const heads = { ...state.heads }
+  delete heads[key]
+  commit({ ...state, configs, heads })
 }
 export const draftConfig = (key: string | undefined): string | undefined => {
   if (key === undefined) return undefined
@@ -160,7 +203,7 @@ export const draftConfig = (key: string | undefined): string | undefined => {
 // ── shadow configs ──────────────────────────────────────────────────────────
 export const isShadowId = (id: string | undefined): boolean =>
   !!id && id.startsWith('shadow-')
-export const newShadowId = () => `shadow-${seq++}`
+export const newShadowId = () => `shadow-${uniqueId()}`
 
 export function addDraftShadow(meta: ShadowMeta, content: string) {
   commit({
@@ -186,12 +229,13 @@ export const draftShadow = (id: string | undefined): ShadowDraft | undefined =>
 
 // locally-created (unpublished) shadows — the server doesn't know these yet, so
 // the matrix takes them as ad-hoc columns to run before they're published
-export const draftCreatedShadows = (): ShadowDraft[] => Object.values(state.shadowsCreated)
+export const draftCreatedShadows = (formatter: string): ShadowDraft[] =>
+  Object.values(state.shadowsCreated).filter((sh) => sh.formatter === formatter)
 
 // server shadows merged with the local draft — what the UI's version lists show
-export function effectiveShadows(server: ShadowMeta[]): ShadowMeta[] {
+export function effectiveShadows(server: ShadowMeta[], formatter: string): ShadowMeta[] {
   const kept = server.filter((s) => !state.shadowsDeleted.includes(s.id))
-  return [...kept, ...Object.values(state.shadowsCreated)]
+  return [...kept, ...draftCreatedShadows(formatter).filter((sh) => !kept.some((s) => s.id === sh.id))]
 }
 
 /**
@@ -215,7 +259,7 @@ export function formatOverrides(
   }
   if (!version) return { formatter: fmt.id }
   const sh = state.shadowsCreated[version]
-  if (sh) return { formatter: fmt.id, version: sh.base, config: sh.content }
+  if (sh?.formatter === fmt.id) return { formatter: fmt.id, version: sh.base, config: sh.content }
   const cfg = draftConfig(`${fmt.id}@${version}`)
   return { formatter: fmt.id, version, ...(cfg !== undefined ? { config: cfg } : {}) }
 }
@@ -231,7 +275,7 @@ export function patchTest(id: string, patch: Partial<TestCase>) {
     commit({ ...state, updated: { ...state.updated, [id]: { ...state.updated[id], ...patch } } })
   }
 }
-export function removeTest(id: string) {
+export function removeTest(id: string, revision = 0) {
   if (isDraftId(id)) {
     const created = { ...state.created }
     delete created[id]
@@ -240,12 +284,43 @@ export function removeTest(id: string) {
     const updated = { ...state.updated }
     delete updated[id]
     const deleted = state.deleted.includes(id) ? state.deleted : [...state.deleted, id]
-    commit({ ...state, updated, deleted })
+    commit({ ...state, updated, deleted, deleteRevisions: { ...state.deleteRevisions, [id]: revision } })
   }
 }
+// Do not silently overwrite a concurrently published test. The review panel
+// explicitly discards, rebases, or saves the local copy as a separate test.
+export function resolveTestConflict(id: string, remote?: TestCase, keepLocal = false) {
+  const updated = { ...state.updated }
+  const deleteRevisions = { ...state.deleteRevisions }
+  const created = { ...state.created }
+  const patch = updated[id]
+  delete updated[id]
+  delete deleteRevisions[id]
+  const deleted = state.deleted.filter((item) => item !== id)
+  if (keepLocal && remote) {
+    if (patch) updated[id] = { ...patch, revision: remote.revision ?? 0 }
+    else {
+      deleted.push(id)
+      deleteRevisions[id] = remote.revision ?? 0
+    }
+  } else if (keepLocal && patch?.language && patch.name && patch.input !== undefined && patch.expected !== undefined) {
+    const newId = newDraftId()
+    created[newId] = { ...patch, id: newId, name: patch.name, language: patch.language,
+      input: patch.input, expected: patch.expected, muted: Boolean(patch.muted) }
+  }
+  commit({ ...state, updated, deleted, created, deleteRevisions })
+}
+
 export const discardAll = () => commit(empty())
 
 // server tests merged with the draft overlay — what the UI actually shows
+export async function fetchCases(language: string, signal: AbortSignal) {
+  const response = await fetch('/api/tests', { signal })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error ?? 'Cannot load tests')
+  return effectiveTests(data).filter((t) => t.language === language)
+}
+
 export function effectiveTests(server: TestCase[]): TestCase[] {
   const merged = server
     .filter((t) => !state.deleted.includes(t.id))
@@ -254,13 +329,22 @@ export function effectiveTests(server: TestCase[]): TestCase[] {
 }
 
 // ── publish ─────────────────────────────────────────────────────────────────
-export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }> {
+let inFlight: Promise<{ ok: boolean; errors: string[] }> | undefined
+export function publishDraft() {
+  inFlight ??= publishSnapshot().finally(() => { inFlight = undefined })
+  return inFlight
+}
+
+async function publishSnapshot(): Promise<{ ok: boolean; errors: string[] }> {
   const s = state
+  if (Object.values(s.shadowsCreated).some((sh) => !sh.formatter)) {
+    return { ok: false, errors: ['Choose a formatter for legacy shadows first'] }
+  }
   const errors: string[] = []
   const fail = async (label: string, r: Response) =>
     errors.push(`${label}: ${(await r.json().catch(() => ({}))).error ?? r.status}`)
 
-  const clearRecord = <K extends 'configs' | 'created' | 'updated' | 'shadowsCreated'>(
+  const clearRecord = <K extends 'updated' | 'shadowsCreated'>(
     field: K,
     key: string,
     published: Draft[K][string],
@@ -271,7 +355,7 @@ export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }>
     commit({ ...state, [field]: next })
   }
 
-  const clearList = (field: 'deleted' | 'shadowsDeleted', id: string) => {
+  const clearList = (field: 'shadowsDeleted', id: string) => {
     if (!state[field].includes(id)) return
     commit({ ...state, [field]: state[field].filter((item) => item !== id) })
   }
@@ -281,7 +365,7 @@ export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }>
   for (const sh of Object.values(s.shadowsCreated)) {
     const r = await fetch('/api/shadow-configs', {
       method: 'POST', headers: JSON_H,
-      body: JSON.stringify({ id: sh.id, base: sh.base, name: sh.name, content: sh.content }),
+      body: JSON.stringify(sh),
     })
     if (!r.ok) await fail(`shadow "${sh.name}"`, r)
     else clearRecord('shadowsCreated', sh.id, sh)
@@ -290,25 +374,36 @@ export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }>
     const { formatter, version } = parseConfigKey(key)
     const r = await fetch(`/api/config/${formatter}`, {
       method: 'PUT', headers: JSON_H,
-      body: JSON.stringify({ content: s.configs[key], ...(version ? { version } : {}) }),
+      body: JSON.stringify({ content: s.configs[key], expected_seq: s.heads[key], ...(version ? { version } : {}) }),
     })
     if (!r.ok) await fail(`config ${key}`, r)
-    else clearRecord('configs', key, s.configs[key])
+    else if (state.configs[key] === s.configs[key]) clearConfigDraft(key)
+    else if (state.configs[key] !== undefined) {
+      const { seq } = await r.json()
+      commit({ ...state, heads: { ...state.heads, [key]: seq } })
+    }
   }
   for (const id of s.deleted) {
-    const r = await fetch(`/api/tests/${id}`, { method: 'DELETE' })
+    const revision = s.deleteRevisions[id]
+    const query = revision === undefined ? '' : `?revision=${revision}`
+    const r = await fetch(`/api/tests/${id}${query}`, { method: 'DELETE' })
     if (!r.ok && r.status !== 404) await fail(`delete ${id}`, r)
-    else clearList('deleted', id)
+    else resolveTestConflict(id)
   }
   for (const id of Object.keys(s.updated)) {
     const r = await fetch(`/api/tests/${id}`, {
       method: 'PUT', headers: JSON_H, body: JSON.stringify(s.updated[id]),
     })
     if (!r.ok) await fail(`update ${id}`, r)
-    else clearRecord('updated', id, s.updated[id])
+    else if (state.updated[id] === s.updated[id]) clearRecord('updated', id, s.updated[id])
+    else {
+      const saved = await r.json()
+      if (state.updated[id]) patchTest(id, { revision: saved.revision })
+    }
   }
   for (const t of Object.values(s.created)) {
     const body = {
+      creation_id: t.id,
       name: t.name,
       language: t.language,
       input: t.input,
@@ -318,7 +413,26 @@ export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }>
     }
     const r = await fetch('/api/tests', { method: 'POST', headers: JSON_H, body: JSON.stringify(body) })
     if (!r.ok) await fail(`create "${t.name}"`, r)
-    else clearRecord('created', t.id, t)
+    else {
+      const saved: TestCase = await r.json()
+      if (!saved?.id) {
+        errors.push(`create ${t.name}: missing ID in server response`)
+        continue
+      }
+      const latest = state.created[t.id]
+      // Another tab may already have completed this same creation.
+      if (!latest) continue
+      // A retry after a lost response may return the original, older payload.
+      // Keep any subsequent edit, but now address it by the server's ID.
+      const created = { ...state.created }
+      const updated = { ...state.updated }
+      delete created[t.id]
+      if ((['name', 'language', 'input', 'expected', 'muted', 'note'] as const)
+        .some((key) => (latest[key] ?? '') !== (saved[key] ?? ''))) {
+        updated[saved.id] = { ...latest, id: saved.id, revision: saved.revision }
+      }
+      commit({ ...state, created, updated })
+    }
   }
   for (const id of s.shadowsDeleted) {
     const r = await fetch(`/api/shadow-configs/${id}`, { method: 'DELETE' })
@@ -332,7 +446,7 @@ export async function publishDraft(): Promise<{ ok: boolean; errors: string[] }>
 export const useDraft = (): Draft => useSyncExternalStore(subscribe, getDraft)
 export const useDraftCount = (): number => draftCount(useDraft())
 // server shadows merged with the draft, re-rendering when the draft changes
-export const useShadows = (server: ShadowMeta[]): ShadowMeta[] => {
+export const useShadows = (server: ShadowMeta[], formatter: string): ShadowMeta[] => {
   useDraft()
-  return effectiveShadows(server)
+  return effectiveShadows(server, formatter)
 }

@@ -7,10 +7,17 @@ stdout, so we never touch the filesystem for user code.
 from __future__ import annotations
 
 import os
+import select
+import selectors
 import subprocess
 import tempfile
+import threading
+import time
+
 from contextlib import contextmanager
 from pathlib import Path
+
+from batches import current_budget
 
 BACKEND_DIR = Path(__file__).resolve().parent
 CONFIGS_DIR = BACKEND_DIR / "configs"
@@ -53,19 +60,90 @@ class FormatError(Exception):
     """Raised when a formatter exits non-zero or cannot be run."""
 
 
+_process_slots = threading.BoundedSemaphore(6)
+
+
+MAX_OUTPUT = 4 * 1024 * 1024
+
+
+def _communicate(argv: list[str], code: str, timeout: float) -> subprocess.CompletedProcess:
+    """Drain both pipes while writing stdin; never buffer unlimited output.
+
+    Production runs on Linux. Windows selectors cannot multiplex anonymous pipes,
+    so keep the stdlib's threaded implementation there and check size on return.
+    """
+    if os.name == 'nt':
+        return subprocess.run(argv, input=code, capture_output=True, text=True, timeout=timeout)
+    budget = current_budget.get()
+    end = time.monotonic() + timeout
+    data = memoryview(code.encode())
+    out, err = bytearray(), bytearray()
+    pipe = subprocess.PIPE
+    with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, bufsize=0) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+                selector.register(proc.stdout, selectors.EVENT_READ, out)
+                selector.register(proc.stderr, selectors.EVENT_READ, err)
+                while selector.get_map():
+                    if budget:
+                        budget.check()
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    for key, event in selector.select(min(0.25, remaining)):
+                        if event == selectors.EVENT_WRITE:
+                            try:
+                                data = data[os.write(key.fd, data[:select.PIPE_BUF]):]
+                            except BrokenPipeError:
+                                data = data[:0]
+                            if data:
+                                continue
+                        else:
+                            chunk = os.read(key.fd, 65536)
+                            if chunk:
+                                key.data.extend(chunk)
+                                if len(out) + len(err) > MAX_OUTPUT:
+                                    raise FormatError('Formatter output exceeds 4 MiB')
+                                continue
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+            proc.wait(timeout=max(0.01, end - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def text(buffer):
+        return buffer.decode().replace('\r\n', '\n').replace('\r', '\n')
+
+    return subprocess.CompletedProcess(argv, proc.returncode, text(out), text(err))
+
+
 def _run(argv: list[str], code: str) -> str:
+    if len(code.encode()) > 2 * 1024 * 1024:
+        raise FormatError("Input exceeds 2 MiB")
+    budget = current_budget.get()
+    if budget:
+        budget.check()
+    if not _process_slots.acquire(timeout=5):
+        raise FormatError("All formatter workers busy; retry later")
     try:
-        proc = subprocess.run(
-            argv,
-            input=code,
-            capture_output=True,
-            text=True,
-            timeout=FORMAT_TIMEOUT_SEC,
-        )
+        timeout = FORMAT_TIMEOUT_SEC
+        if budget:
+            budget.check()
+            timeout = min(timeout, max(0.01, budget.deadline - time.monotonic()))
+        proc = _communicate(argv, code, timeout)
     except FileNotFoundError as exc:
         raise FormatError(f"binary not found: {argv[0]}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise FormatError(f"formatter timed out after {FORMAT_TIMEOUT_SEC}s") from exc
+        raise FormatError(f"formatter timed out after {timeout:g}s") from exc
+    except (OSError, UnicodeError) as exc:
+        raise FormatError(f"Cannot run formatter: {exc}") from exc
+    finally:
+        _process_slots.release()
+
+    if len(proc.stdout.encode()) + len(proc.stderr.encode()) > MAX_OUTPUT:
+        raise FormatError("Formatter output exceeds 4 MiB")
 
     if proc.returncode != 0:
         raise FormatError(proc.stderr.strip() or f"exit code {proc.returncode}")
@@ -110,6 +188,8 @@ def _config_file(config: str | None, default_path: str, suffix: str):
     if config is None:
         yield default_path
         return
+    if len(config.encode()) > 2 * 1024 * 1024:
+        raise FormatError("Config exceeds 2 MiB")
     tmp = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
     try:
         tmp.write(config)

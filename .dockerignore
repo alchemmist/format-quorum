@@ -5,3 +5,11 @@ app/.env*
 .git
 .gitignore
 backups
+backend/.venv
+backend/config_history
+backend/clang_versions
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/*.pyc
+backend/.env*

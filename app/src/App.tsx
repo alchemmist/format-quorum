@@ -8,7 +8,8 @@ import AddCustomFormatter from './AddCustomFormatter'
 import AppHeader, { type View } from './AppHeader'
 import { computeDiff } from './useDiff'
 import { getQueryParam, languageFromPath, setLanguagePath, setQueryParam } from './url'
-import { useDraftCount, publishDraft, discardAll, formatOverrides } from './draftStore'
+import { useRequest } from './useRequest'
+import { useDraft, draftCount as countChanges, useStorageWarning, addDraftShadow, publishDraft, discardAll, formatOverrides } from './draftStore'
 import { bundledLanguages, languageDemo, languageLabel } from './languages'
 import {
   loadFormatters,
@@ -96,7 +97,11 @@ export default function App() {
   // same test re-triggers the focus in TestsView)
   const [focusTest, setFocusTest] = useState<string | null>(null)
   const [focusSeq, setFocusSeq] = useState(0)
-  const draftCount = useDraftCount()
+  const draft = useDraft()
+  const draftCount = countChanges(draft)
+  const storageWarning = useStorageWarning()
+  const legacyShadow = Object.values(draft.shadowsCreated).find((sh) => !sh.formatter)
+  const formatting = useRequest()
   const [publishing, setPublishing] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
 
@@ -168,10 +173,20 @@ export default function App() {
     setStatus({ kind: 'idle' })
   }, [])
 
+  const configSignature = JSON.stringify(formatOverrides(formatter || language, version))
+  const selectVersion = useCallback((v: string) => setVersionFor(formatter, v), [formatter, setVersionFor])
+  useEffect(() => {
+    formatting.cancel()
+    setStatus((s) => s.kind === 'error' ? s : { kind: 'idle' })
+    setOutputCode('')
+  }, [formatting, inputCode, language, formatter, version, configSignature, refreshKey])
+
   const handleFormat = useCallback(async () => {
+    const signal = formatting.start()
     setStatus({ kind: 'loading' })
     try {
       const res = await fetch('/api/format', {
+        signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -183,6 +198,7 @@ export default function App() {
         }),
       })
       const data = await res.json()
+      if (signal.aborted) return
       if (!res.ok) {
         setStatus({ kind: 'error', message: data.error ?? 'Unknown error' })
         return
@@ -190,9 +206,10 @@ export default function App() {
       setOutputCode(data.formatted)
       setStatus({ kind: 'done' })
     } catch (e) {
+      if (signal.aborted) return
       setStatus({ kind: 'error', message: String(e) })
     }
-  }, [inputCode, language, formatter, version])
+  }, [inputCode, language, formatter, version, formatting])
 
   // jump from the matrix to a specific test in the Tests view
   const pickTest = useCallback((id: string) => {
@@ -203,26 +220,29 @@ export default function App() {
   }, [])
 
   const handleReset = useCallback(() => {
+    formatting.cancel()
     setInputCode(languageDemo(language))
     setOutputCode('')
     setStatus({ kind: 'idle' })
-  }, [language])
+  }, [language, formatting])
 
   const handlePublish = useCallback(async () => {
     if (!publishingEnabled()) return
     setPublishing(true)
     try {
       const { ok, errors } = await publishDraft()
-      setRefreshKey((k) => k + 1)
       if (!ok) {
         setStatus({ kind: 'error', message: `Publish failed: ${errors.join('; ')}` })
         return
       }
-      if (outputCode) handleFormat() // playground now reflects the published config
+      setStatus({ kind: 'idle' })
+    } catch (e) {
+      setStatus({ kind: 'error', message: `Publish interrupted. Completed changes kept; retry remaining drafts. ${e}` })
     } finally {
+      setRefreshKey((k) => k + 1)
       setPublishing(false)
     }
-  }, [outputCode, handleFormat])
+  }, [])
 
   const statusText =
     status.kind === 'loading'
@@ -244,7 +264,14 @@ export default function App() {
           publishing={publishing}
           publishingEnabled={canPublish}
           onPublish={handlePublish}
-          onDiscard={discardAll}
+          onDiscard={() => {
+            if (!window.confirm('Discard all local drafts?')) return
+            discardAll()
+            formatting.cancel()
+            setOutputCode('')
+            setStatus({ kind: 'idle' })
+            setRefreshKey((k) => k + 1)
+          }}
           center={
             <>
               <Select
@@ -263,10 +290,10 @@ export default function App() {
               <AddCustomFormatter language={language} onCreated={setFormatter} />
               {formatterById(formatter)?.versioned && (
                 <ClangVersionControl
-                  key={formatter}
+                  key={`${formatter}:${refreshKey}`}
                   formatterId={formatter}
                   value={version}
-                  onChange={(v) => setVersionFor(formatter, v)}
+                  onChange={selectVersion}
                 />
               )}
             </>
@@ -350,7 +377,28 @@ export default function App() {
         </div>
         )}
 
+        {legacyShadow && (
+          <div role="alert" className="status-bar">
+            Assign “{legacyShadow.name}” ({legacyShadow.base}) before publishing:
+            <Select value={[]} placeholder="Choose formatter" width={220}
+              onUpdate={([id]) => addDraftShadow({ ...legacyShadow, formatter: id }, legacyShadow.content)}>
+              {formatters.filter((f) => f.versioned && f.config).map((f) => (
+                <Select.Option key={f.id} value={f.id}>{f.id}</Select.Option>
+              ))}
+            </Select>
+          </div>
+        )}
         <div className="status-bar">
+          {storageWarning && <>
+            <span role="alert" className="status-text error">{storageWarning}</span>
+            <Button size="s" onClick={() => {
+              const link = document.createElement('a')
+              link.href = URL.createObjectURL(new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' }))
+              link.download = 'format-quorum-drafts.json'
+              link.click()
+              setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+            }}>Export drafts</Button>
+          </>}
           <span className={`status-text${status.kind === 'error' ? ' error' : ''}`}>
             {statusText}
           </span>
@@ -382,9 +430,6 @@ export default function App() {
               initialFormatter={formatter || language}
               initialVersion={version}
               onClose={() => setConfigOpen(false)}
-              onSaved={() => {
-                if (outputCode) handleFormat()
-              }}
             />
           </Suspense>
         )}

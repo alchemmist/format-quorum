@@ -46,3 +46,35 @@ volume data is not overwritten during deployment.
 
 The local Compose file uses equivalent `format-quorum-local_*` volumes and bind
 mounts `backend/configs/` so config materialization is visible in the checkout.
+
+## Upgrading existing installations
+
+Run **one Uvicorn process per writable set of volumes**. File locks here are
+thread locks, not distributed locks. Stop writes and take a verified backup of
+all three volumes before upgrading. Include hidden files. Resume on a separate
+copy first and check the number of cases, histories, shadows and installed builds.
+
+- A nonempty pre-marker test volume is adopted, not merged with the image.
+  A fresh volume is seeded once. `.initialized` prevents reseeding even if
+  all tests are later deleted. A deliberately empty legacy volume has no way
+  to signal this: create an empty `.initialized` there **before** first start.
+  An interrupted first copy has a `.seeding` manifest. Restart with the same
+  image; mismatching files are never replaced automatically.
+- `.pending-move` records a language transfer. The next store operation
+  recovers it. Avoid editing either path by hand while a journal exists.
+- Corrupt registries, histories and test files should be restored from backup,
+  not deleted to force reseeding. A broken custom formatter registry blocks
+  startup. An unreadable history prevents operations on its key. Inspect the
+  server logs and preserve a copy of the damaged file before recovery.
+- Uploaded formatters use `.default` to select the most recent upload. The
+  fallback for old volumes is the most recently modified installed version.
+  Histories under `config_history/archive/` are for manual recovery and are
+  not loaded into new formatters. Archive retention is an operator decision.
+- Local Compose publishes on loopback by default. Change `FORMAT_QUORUM_BIND`
+  only on trusted networks. Production publishing and binary upload settings
+  remain independent; do not enable them on an untrusted public endpoint.
+
+Browser drafts remain in `fq-draft-v1`. Old shadow drafts need an explicit
+formatter assignment in the UI. When drafts cannot be saved locally, export
+them before reloading. Publishing consists of independent operations, not a
+transaction: already accepted items stay published if another operation fails.

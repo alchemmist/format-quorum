@@ -17,7 +17,7 @@ services:
     container_name: format-quorum
     restart: unless-stopped
     ports:
-      - "${FORMAT_QUORUM_PORT:-3000}:3000"
+      - "${FORMAT_QUORUM_BIND:-127.0.0.1}:${FORMAT_QUORUM_PORT:-3000}:3000"
     environment:
       PORT: "3000"
       FRONTEND_DIST: /app/frontend

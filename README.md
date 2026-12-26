@@ -36,3 +36,26 @@ versions, and see which decisions a config change fixes or breaks.
 - [Deployment](deploy/README.md)
 
 Licensed under the [MIT License](LICENSE).
+
+## Reliability checks
+
+From the repository root, after installing the [development dependencies](docs/getting-started.md):
+
+```sh
+(cd app && npm ci && npm run lint && npm test && npm run build)
+(cd backend && .venv/bin/python -m pytest -ra)
+(cd app && npx playwright install chromium --only-shell)
+(cd backend && .venv/bin/python -m pytest itests/browser_flow.py)
+```
+
+The full-stack Chromium flow uses disposable storage. To verify the packaged
+formatters including Java, run the image's bundled examples **without attaching
+any volumes**:
+
+```sh
+docker build -t format-quorum:check .
+docker run --rm -i --network none format-quorum:check python - < scripts/check_image.py
+```
+
+See the [upgrade notes](docs/configuration.md#upgrading-existing-installations)
+and [API concurrency contract](docs/api.md#snapshot-and-concurrency-contract).

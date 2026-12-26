@@ -11,7 +11,7 @@ import {
   TextInput,
 } from '@gravity-ui/uikit'
 import { ArrowDownToLine, Layers } from '@gravity-ui/icons'
-import { useShadows, deleteShadow, type ShadowMeta } from './draftStore'
+import { draftShadow, useShadows, deleteShadow, type ShadowMeta } from './draftStore'
 import { ShadowLabel } from './ShadowLabel'
 import { formatterById } from './formatters'
 
@@ -46,21 +46,27 @@ export default function ClangVersionControl({
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const res = await fetch(versionsApi)
+      const res = await fetch(versionsApi, { signal })
       const data: VersionsState = await res.json()
+      if (!res.ok || signal.aborted) return
       setState(data)
       // Adopt the backend default once, so the Select shows something sensible.
-      if (value === undefined && data.default) onChange(data.default)
+      if (data.default && (!value || (!data.versions.includes(value) &&
+        !data.shadows?.some((s) => s.id === value) && draftShadow(value)?.formatter !== formatterId))) {
+        onChange(data.default)
+      }
     } catch {
       /* ignore — header just won't show versions */
     }
-  }, [value, onChange, versionsApi])
+  }, [value, onChange, versionsApi, formatterId])
 
   useEffect(() => {
     // reload whenever the formatter changes — each formatter has its own versions
-    load()
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
   }, [load])
 
   const addVersion = useCallback(
@@ -114,7 +120,7 @@ export default function ClangVersionControl({
   )
 
   const versions = state?.versions ?? []
-  const shadows = useShadows(state?.shadows ?? [])
+  const shadows = useShadows(state?.shadows ?? [], formatterId)
   const selected = value ?? state?.default ?? undefined
   // custom formatters are backed by user-uploaded binaries — offer to download
   // the exact binary for the selected (installed) version
@@ -245,7 +251,7 @@ export default function ClangVersionControl({
             {versions.map((v) => (
               <div key={v} className="version-list-item">
                 <Text>{v}</Text>
-                {v !== state?.default && (
+                {(isCustom || v !== state?.default) && (
                   <Button
                     view="flat-danger"
                     size="xs"

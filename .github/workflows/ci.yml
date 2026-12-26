@@ -65,6 +65,21 @@ jobs:
         working-directory: backend
         run: .venv/bin/python -m pytest
 
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Browser integration against an isolated backend
+        run: |
+          cd app
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium --only-shell
+          cd ../backend
+          .venv/bin/python -m pytest itests/browser_flow.py
+
   frontend-build:
     name: Frontend build
     runs-on: ubuntu-latest
@@ -104,3 +119,6 @@ jobs:
 
       - name: Build the production image end-to-end
         run: docker build -t format-quorum:ci .
+
+      - name: Check packaged toolchains and baseline tests without network or host volumes
+        run: docker run --rm -i --network none format-quorum:ci python - < scripts/check_image.py

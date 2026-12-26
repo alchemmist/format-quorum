@@ -19,11 +19,10 @@ in Docker), so published shadows survive deploys::
 
 from __future__ import annotations
 
-import json
 import threading
 from pathlib import Path
 
-from persistence import atomic_write_json
+from persistence import atomic_write_json, read_registry, Conflict
 
 
 class ShadowStore:
@@ -33,14 +32,8 @@ class ShadowStore:
         self._lock = threading.Lock()
 
     def _load(self) -> list[dict]:
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return data
-            except (json.JSONDecodeError, OSError):
-                pass
-        return []
+        items = read_registry(self.path, ("id", "base", "name"))
+        return items
 
     def _save(self, items: list[dict]) -> None:
         atomic_write_json(self.path, items)
@@ -58,15 +51,15 @@ class ShadowStore:
         return self.get(version) is not None
 
     # ── writes ───────────────────────────────────────────────────────────────
-    def create(
-        self, shadow_id: str, base: str, name: str, formatter: str = "clang-format"
-    ) -> dict:
+    def create(self, shadow_id: str, base: str, name: str, formatter: str = "clang-format") -> dict:
         """Register (or update) a shadow's identity. Idempotent on ``id``."""
         entry = {"id": shadow_id, "base": base, "name": name, "formatter": formatter}
         with self._lock:
             items = self._load()
             existing = next((s for s in items if s["id"] == shadow_id), None)
             if existing is not None:
+                if existing.get("formatter", "clang-format") != formatter:
+                    raise Conflict("Shadow belongs to another formatter")
                 existing.update(entry)
             else:
                 items.append(entry)

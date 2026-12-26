@@ -126,7 +126,8 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # backend source + formatter configs
-COPY backend/ .
+COPY backend/*.py backend/entrypoint.sh ./
+COPY backend/configs/ ./configs/
 
 # baseline tests baked into the image as a read-only seed; the entrypoint copies
 # them into the (named-volume) tests dir only when that volume is still empty.

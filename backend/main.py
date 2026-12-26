@@ -12,16 +12,21 @@ aliases (cpp→clang-format, python→ruff) so existing clients keep working.
 from __future__ import annotations
 
 import base64
+import logging
+import threading
+from functools import wraps
 import json
 import os
 import shutil
 import tempfile
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+import batches
 
 import formatter_registry as registry
 from formatters import (
@@ -42,7 +47,7 @@ from versions import (
 from custom_formatter_store import CustomFormatterStore
 from config_store import ConfigStore
 from shadow_store import ShadowStore
-from persistence import atomic_write_json, atomic_write_text
+from persistence import atomic_write_json, atomic_write_text, Conflict, StorageError
 
 BACKEND_DIR = Path(__file__).resolve().parent
 # Where the built frontend lives. Set FRONTEND_DIST in Docker.
@@ -91,6 +96,41 @@ def _publish_blocked() -> JSONResponse | None:
     return None
 
 app = FastAPI(title="format-quorum", version="0.9.0")
+
+
+@app.exception_handler(Conflict)
+async def conflict_response(request, exc):
+    return JSONResponse({"error": str(exc)}, status_code=409)
+
+
+@app.exception_handler(StorageError)
+async def storage_response(request, exc):
+    return JSONResponse({"error": str(exc)}, status_code=503)
+
+
+@app.exception_handler(OSError)
+async def io_error_response(request, exc):
+    logging.error("Storage operation failed", exc_info=exc)
+    return JSONResponse({"error": "Storage unavailable; check server logs before retrying"}, status_code=503)
+
+
+@app.exception_handler(batches.BatchLimit)
+async def batch_response(request, exc):
+    return JSONResponse({"error": str(exc)}, status_code=503)
+
+
+# Serialize cross-store changes (e.g. creating a shadow vs removing its base).
+_catalog = threading.RLock()
+
+
+def catalog_locked(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _catalog:
+            return fn(*args, **kwargs)
+    return locked
+
+
 tests = TestStore(TESTS_DIR)
 configs = ConfigStore(CONFIG_HISTORY_DIR)
 # shadow configs: named alt configs that reuse an installed binary (their `base`)
@@ -132,7 +172,7 @@ CONFIG_LANGS = tuple(sorted(registry.languages()))
 # ── formatter / version / config resolution ───────────────────────────────────
 def _default_version(formatter_id: str) -> str | None:
     mgr = version_mgrs.get(formatter_id)
-    return mgr.base_version if mgr else None
+    return mgr.default_version() if mgr else None
 
 
 def _config_key(formatter_id: str, version: str | None = None) -> str:
@@ -143,22 +183,6 @@ def _config_key(formatter_id: str, version: str | None = None) -> str:
         v = version or _default_version(formatter_id)
         return f"{formatter_id}@{v}" if v else formatter_id
     return formatter_id
-
-
-def _real_version(version: str | None) -> str | None:
-    """Map a shadow id to the real version it runs on (its base); pass real
-    versions through."""
-    sh = shadows.get(version)
-    return sh["base"] if sh else version
-
-
-def _formatter_bin(formatter_id: str, version: str | None) -> str | None:
-    """The installed binary for a version/shadow of a formatter, or None (None =
-    use the formatter's default binary on PATH)."""
-    mgr = version_mgrs.get(formatter_id)
-    if mgr is None:
-        return None
-    return mgr.get_binary(_real_version(version))
 
 
 def _ensure_config(formatter_id: str, version: str | None = None) -> str:
@@ -173,6 +197,8 @@ def _ensure_config(formatter_id: str, version: str | None = None) -> str:
         seed_key = _config_key(sh.get("formatter", formatter_id), sh["base"])
     else:
         seed_key = _config_key(formatter_id, None)
+    if key == seed_key and registry.get(formatter_id).custom:
+        seed_key = formatter_id
     if key != seed_key:
         configs.ensure_seeded(key, seed_from_key=seed_key)
     return key
@@ -207,6 +233,9 @@ def _resolve_binary(formatter_id: str, version: str | None):
         return None, JSONResponse(
             {"error": f"unknown formatter: {formatter_id}"}, status_code=400
         )
+    shadow = shadows.get(version)
+    if shadow and shadow.get("formatter", "clang-format") != formatter_id:
+        return None, JSONResponse({"error": "Shadow belongs to another formatter"}, status_code=400)
     if not f.versioned:
         return None, None
     mgr = version_mgrs.get(formatter_id)
@@ -216,7 +245,7 @@ def _resolve_binary(formatter_id: str, version: str | None):
     base_less = bool(mgr and mgr.base_version is None)
     if not version and not base_less:
         return None, None
-    binary = _formatter_bin(formatter_id, version)
+    binary = mgr.get_binary(shadow["base"] if shadow else version) if mgr else None
     if binary is None:
         detail = f"{f.label} {version} is not installed" if version else (
             f"{f.label} has no uploaded binary yet"
@@ -231,6 +260,20 @@ def _resolved_version(fmt, version: str | None) -> str | None:
     if not fmt.versioned:
         return None
     return version or _default_version(fmt.id)
+
+
+@catalog_locked
+def _execution(fmt, version: str | None, config: str | None = None):
+    """Resolve one immutable binary/config pair before starting a run.
+
+    Never hold the catalog lock while waiting for a formatter process.
+    """
+    if fmt.custom and not version:
+        version = _default_version(fmt.id)
+    binary, error = _resolve_binary(fmt.id, version)
+    if not error and config is None and fmt.config is not None:
+        config = configs.current(_ensure_config(fmt.id, version))
+    return binary, config, error
 
 
 def _config_target(key: str, version: str | None):
@@ -296,37 +339,27 @@ def _migrate_legacy_keys() -> None:
 
 def _init_configs() -> None:
     _migrate_legacy_keys()
-    # a formatter that just gained a version axis (ruff/black): its old single
-    # config history (`<id>`) becomes the default version's config (`<id>@<base>`),
-    # once, so a previously-published config survives the switch. Idempotent.
-    for fid, mgr in version_mgrs.items():
-        default_key = _config_key(fid, None)
-        if default_key != fid and configs.exists(fid) and not configs.exists(default_key):
-            configs.migrate(fid, default_key)
-    # seed (+ optionally materialize) each formatter's default-version config
     for f in registry.FORMATTERS.values():
         if f.config is None:
             continue
-        key = _config_key(f.id, None)
-        if f.config.materialize:
-            configs.set_materialize(key, f.config.seed_path)
-        configs.ensure_seeded(
-            key, seed_text=Path(f.config.seed_path).read_text(encoding="utf-8")
-        )
-        if f.config.materialize:
-            configs.materialize(key)
-    # every other already-installed version of a versioned formatter gets its own
-    # config, cloned once from that formatter's default (skip configless formatters
-    # like prettier/shfmt — they have a version axis but no per-version config)
-    for fid, mgr in version_mgrs.items():
-        f = registry.get(fid)
-        if f is None or f.config is None:
-            continue
-        default_key = _config_key(fid, None)
-        for v in mgr.state().get("versions", []):
-            k = _config_key(fid, v)
-            if k != default_key:
-                configs.ensure_seeded(k, seed_from_key=default_key)
+        try:
+            key = _config_key(f.id, None)
+            if key != f.id and configs.exists(f.id) and not configs.exists(key):
+                configs.migrate(f.id, key)
+            if f.config.materialize:
+                configs.set_materialize(key, f.config.seed_path)
+            configs.ensure_seeded(key, seed_text=Path(f.config.seed_path).read_text(encoding="utf-8"))
+            if f.config.materialize:
+                configs.materialize(key)
+            mgr = version_mgrs.get(f.id)
+            for version in mgr.state()["versions"] if mgr else []:
+                other = _config_key(f.id, version)
+                if other != key:
+                    configs.ensure_seeded(other, seed_from_key=key)
+        except StorageError:
+            # Never reseed or materialize an unreadable history. Reads and writes
+            # to that key will report 503; unrelated formatters stay available.
+            logging.exception("Failed to initialize %s", f.id)
 
 
 _init_configs()
@@ -361,12 +394,9 @@ def api_format(req: FormatRequest):
     if err:
         return err
     version = req.version or req.clang_version
-    binary, err = _resolve_binary(fmt.id, version)
+    binary, config, err = _execution(fmt, version, req.config)
     if err:
         return err
-    config = req.config
-    if config is None and fmt.config is not None:
-        config = configs.current(_ensure_config(fmt.id, version))
     try:
         formatted = format_code(req.code, fmt.id, binary=binary, config=config)
     except FormatError as exc:
@@ -430,6 +460,7 @@ def api_formatter_add_version(formatter_id: str, req: AddVersionRequest):
 
 
 @app.delete("/api/formatters/{formatter_id}/versions/{version}")
+@catalog_locked
 def api_formatter_remove_version(formatter_id: str, version: str):
     blocked = _publish_blocked()
     if blocked:
@@ -439,6 +470,8 @@ def api_formatter_remove_version(formatter_id: str, version: str):
         return JSONResponse(
             {"error": f"formatter {formatter_id} has no version axis"}, status_code=400
         )
+    if any(sh["base"] == version for sh in _versions_state(formatter_id)["shadows"]):
+        raise Conflict("Remove dependent shadows before removing this version")
     ok, error = mgr.remove_version(version)
     if not ok:
         return JSONResponse({"error": error}, status_code=400)
@@ -446,7 +479,7 @@ def api_formatter_remove_version(formatter_id: str, version: str):
     # their config too; a real X.Y.Z can be reinstalled, so its config is kept.
     f = registry.get(formatter_id)
     if f is not None and f.custom:
-        configs.drop(_config_key(formatter_id, version))
+        configs.archive(_config_key(formatter_id, version))
     return _versions_state(formatter_id)
 
 
@@ -479,6 +512,7 @@ def api_custom_formatters():
 
 
 @app.post("/api/custom-formatters")
+@catalog_locked
 def api_custom_formatter_upload(req: CustomFormatterRequest):
     """Create (or add a version to) a user-defined formatter from an uploaded
     binary. It shows up as its own formatter for the chosen language, alongside
@@ -503,7 +537,7 @@ def api_custom_formatter_upload(req: CustomFormatterRequest):
     # a version label the user picked, or a default that doesn't collide
     if req.version:
         version = slugify(req.version)
-        if version is None or not LABEL_RE.match(version):
+        if version is None or not LABEL_RE.match(version) or version.startswith("shadow-"):
             return JSONResponse({"error": "invalid version label"}, status_code=400)
     else:
         version = "v1"
@@ -532,6 +566,7 @@ def api_custom_formatter_upload(req: CustomFormatterRequest):
                 _config_key(fid, None), seed_from_key=_config_key(base.id, None)
             )
     mgr = version_mgrs.get(fid) or _build_manager(registry.get(fid))
+    seed = _config_key(fid, None)
 
     fd, name = tempfile.mkstemp()
     tmp_path = Path(name)
@@ -552,13 +587,15 @@ def api_custom_formatter_upload(req: CustomFormatterRequest):
     # seed this version's config, then apply the user's config text if given
     f = registry.get(fid)
     if f.config is not None:
-        key = _ensure_config(fid, version)
+        key = _config_key(fid, version)
+        configs.ensure_seeded(key, seed_from_key=seed)
         if req.config is not None:
             configs.record(key, req.config, message="custom formatter config")
     return {**_versions_state(fid), "formatter": custom_formatters.get(fid), "added": version}
 
 
 @app.delete("/api/custom-formatters/{formatter_id}")
+@catalog_locked
 def api_custom_formatter_delete(formatter_id: str):
     blocked = _publish_blocked()
     if blocked:
@@ -566,10 +603,12 @@ def api_custom_formatter_delete(formatter_id: str):
     f = registry.get(formatter_id)
     if f is None or not f.custom:
         return JSONResponse({"error": "not a custom formatter"}, status_code=404)
+    if _versions_state(formatter_id)["shadows"]:
+        raise Conflict("Remove dependent shadows before deleting this formatter")
+    configs.archive(formatter_id)
+    custom_formatters.delete(formatter_id)
     registry.unregister(formatter_id)
     version_mgrs.pop(formatter_id, None)
-    custom_formatters.delete(formatter_id)
-    configs.drop(_config_key(formatter_id, None))
     root = VERSIONS_DIR / formatter_id
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
@@ -624,6 +663,7 @@ class ShadowCreate(BaseModel):
 
 
 @app.post("/api/shadow-configs")
+@catalog_locked
 def api_shadow_create(body: ShadowCreate):
     """Register a shadow config and seed its config text. The id is client-chosen
     (so an unpublished draft and its publish refer to the same shadow); it must
@@ -649,22 +689,27 @@ def api_shadow_create(body: ShadowCreate):
             status_code=400,
         )
     mgr = version_mgrs.get(fmt.id)
-    if mgr is None or mgr.get_binary(body.base) is None:
+    if not body.base or mgr is None or mgr.get_binary(body.base) is None:
         return JSONResponse(
             {"error": f"base {fmt.label} {body.base} is not installed"}, status_code=400
         )
-    sh = shadows.create(
-        sid, body.base, (body.name or "shadow").strip() or "shadow", formatter=fmt.id
-    )
+    existing = shadows.get(sid)
+    if existing and (existing.get("formatter", "clang-format") != fmt.id or existing["base"] != body.base):
+        raise Conflict("Shadow ID already assigned to another formatter or base")
     key = _config_key(fmt.id, sid)
     if configs.exists(key):
         configs.record(key, body.content, message="shadow config update")
     else:
         configs.ensure_seeded(key, seed_text=body.content)
+    # Only expose a new shadow after its history was persisted successfully.
+    sh = shadows.create(
+        sid, body.base, (body.name or "shadow").strip() or "shadow", formatter=fmt.id
+    )
     return {"ok": True, "shadow": sh, "shadows": shadows.list()}
 
 
 @app.delete("/api/shadow-configs/{shadow_id}")
+@catalog_locked
 def api_shadow_delete(shadow_id: str):
     blocked = _publish_blocked()
     if blocked:
@@ -673,7 +718,7 @@ def api_shadow_delete(shadow_id: str):
     if not shadows.delete(shadow_id):
         return JSONResponse({"error": "shadow config not found"}, status_code=404)
     fmt_id = (sh or {}).get("formatter", "clang-format")
-    configs.drop(_config_key(fmt_id, shadow_id))  # drop its config history too
+    configs.archive(_config_key(fmt_id, shadow_id))
     return {"ok": True, "shadows": shadows.list()}
 
 
@@ -687,7 +732,26 @@ class TestIn(BaseModel):
     note: str = ""
 
 
+class CreateTest(TestIn):
+    creation_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class SnapshotTest(TestIn):
+    id: str
+
+
+class SuiteRequest(BaseModel):
+    cases: list[SnapshotTest] | None = Field(default=None, max_length=batches.MAX_CASES)
+
+    def snapshot(self, language: str | None) -> list[dict]:
+        rows = tests.list() if self.cases is None else [case.model_dump() for case in self.cases]
+        if len({r["id"] for r in rows}) != len(rows):
+            raise Conflict("Duplicate IDs in test snapshot")
+        return [r for r in rows if language is None or r["language"] == language]
+
+
 class TestPatch(BaseModel):
+    revision: int | None = None
     name: str | None = None
     language: str | None = None
     input: str | None = None
@@ -696,7 +760,7 @@ class TestPatch(BaseModel):
     note: str | None = None
 
 
-class RunRequest(BaseModel):
+class RunRequest(SuiteRequest):
     language: str | None = None
     formatter: str | None = None
     version: str | None = None
@@ -711,7 +775,7 @@ def api_tests_list():
 
 
 @app.post("/api/tests")
-def api_tests_create(body: TestIn):
+def api_tests_create(body: CreateTest):
     blocked = _publish_blocked()
     if blocked:
         return blocked
@@ -736,44 +800,44 @@ def api_tests_update(test_id: str, body: TestPatch):
 
 
 @app.delete("/api/tests/{test_id}")
-def api_tests_delete(test_id: str):
+def api_tests_delete(test_id: str, revision: int | None = None):
     blocked = _publish_blocked()
     if blocked:
         return blocked
-    if not tests.delete(test_id):
+    if not tests.delete(test_id, revision):
         return JSONResponse({"error": "test not found"}, status_code=404)
     return {"ok": True}
 
 
-def _run_context(formatter: str | None, language: str | None, version: str | None):
-    """Resolve (Formatter|None, binary, error) for a run request.
-    A formatter is only resolved when one is implied (explicit, or a language
-    filter); otherwise each test self-resolves its default formatter."""
-    if not formatter and not language:
-        return None, None, None
-    fmt, err = _request_error(formatter, language)
-    if err:
-        return None, None, err
-    binary, err = _resolve_binary(fmt.id, version)
-    return fmt, binary, err
-
-
 @app.post("/api/tests/run")
-def api_tests_run(body: RunRequest):
+async def api_tests_run(request: Request, body: RunRequest):
+    return await batches.execute(request, _run_suite, body)
+
+
+def _run_suite(body: RunRequest):
     version = body.version or body.clang_version
-    fmt, binary, err = _run_context(body.formatter, body.language, version)
+    if not body.formatter and not body.language:
+        if version or body.config is not None:
+            return JSONResponse({"error": "Select a formatter or language for overrides"}, status_code=400)
+        rows = body.snapshot(None)
+        defaults = {}
+        with _catalog:
+            for lang in {r["language"] for r in rows}:
+                target, error = _request_error(None, lang)
+                if error:
+                    return error
+                executable, cfg, error = _execution(target, None)
+                if error:
+                    return error
+                defaults[lang] = (target.id, executable, cfg)
+        return run_all(rows, defaults=defaults)
+    fmt, err = _request_error(body.formatter, body.language)
     if err:
         return err
-    config = body.config
-    if config is None and fmt is not None and fmt.config is not None:
-        config = configs.current(_ensure_config(fmt.id, version))
-    return run_all(
-        tests,
-        language=(fmt.language if fmt else body.language),
-        formatter=(fmt.id if fmt else None),
-        binary=binary,
-        config=config,
-    )
+    binary, config, err = _execution(fmt, version, body.config)
+    if err:
+        return err
+    return run_all(body.snapshot(fmt.language), fmt.id, binary, config)
 
 
 @app.post("/api/tests/{test_id}/run")
@@ -791,16 +855,13 @@ def api_tests_run_one(test_id: str, body: RunRequest):
             {"error": f"formatter {fmt.id} does not support {rec['language']}"},
             status_code=400,
         )
-    binary, err = _resolve_binary(fmt.id, version)
+    binary, config, err = _execution(fmt, version, body.config)
     if err:
         return err
-    config = body.config
-    if config is None and fmt.config is not None:
-        config = configs.current(_ensure_config(fmt.id, version))
     return run_test(rec, formatter=fmt.id, binary=binary, config=config)
 
 
-class WhatIfRequest(BaseModel):
+class WhatIfRequest(SuiteRequest):
     """A "config hypothesis": format every test against the live config and
     against a candidate, then report which tests flip pass/fail."""
 
@@ -818,7 +879,11 @@ class WhatIfRequest(BaseModel):
 
 
 @app.post("/api/tests/whatif")
-def api_tests_whatif(body: WhatIfRequest):
+async def api_tests_whatif(request: Request, body: WhatIfRequest):
+    return await batches.execute(request, _whatif_suite, body)
+
+
+def _whatif_suite(body: WhatIfRequest):
     """Check a "patch → which tests pass/fail" hypothesis without touching the
     stored config. Runs the suite twice (live config vs candidate) and diffs the
     per-test results."""
@@ -826,13 +891,9 @@ def api_tests_whatif(body: WhatIfRequest):
     if fmt is None:
         return JSONResponse({"error": "unknown formatter/language"}, status_code=400)
     version = body.version or body.clang_version
-    binary, err = _resolve_binary(fmt.id, version)
+    binary, live_cfg, err = _execution(fmt, version)
     if err:
         return err
-
-    live_cfg = (
-        configs.current(_ensure_config(fmt.id, version)) if fmt.config is not None else None
-    )
 
     # Candidate config: a patch merges onto the live config; a full `config` is used as-is.
     candidate = body.config
@@ -842,14 +903,15 @@ def api_tests_whatif(body: WhatIfRequest):
                 {"error": f"patch is not supported for {fmt.label}; pass a full `config`"},
                 status_code=400,
             )
-        candidate = apply_config_patch(body.config or live_cfg or "", body.patch)
+        candidate = apply_config_patch(body.config if body.config is not None else live_cfg or "", body.patch)
 
-    base_run = run_all(
-        tests, language=fmt.language, formatter=fmt.id, binary=binary, config=live_cfg
-    )
-    cand_run = run_all(
-        tests, language=fmt.language, formatter=fmt.id, binary=binary, config=candidate
-    )
+    if candidate is None:
+        candidate = live_cfg
+    rows = body.snapshot(fmt.language)
+    if len(rows) * 2 > batches.MAX_CASES:
+        raise batches.BatchLimit("Comparison exceeds 2,000 formatter calls")
+    base_run = run_all(rows, fmt.id, binary, live_cfg)
+    cand_run = run_all(rows, fmt.id, binary, candidate)
 
     by_id = {r["id"]: r for r in base_run["results"]}
     now_pass: list[str] = []
@@ -863,12 +925,16 @@ def api_tests_whatif(body: WhatIfRequest):
                 "id": cand["id"],
                 "name": cand["name"],
                 "muted": cand["muted"],
+                "baseline_error": live["error"],
+                "patched_error": cand["error"],
                 "baseline_status": live["status"],
                 "patched_status": cand["status"],
                 "baseline_passed": live["passed"],
                 "patched_passed": cand["passed"],
             }
         )
+        if live["error"] or cand["error"]:
+            continue
         if cand["muted"]:
             if cand["passed"] and not live["passed"]:
                 muted_would_pass.append(cand["name"])
@@ -877,7 +943,10 @@ def api_tests_whatif(body: WhatIfRequest):
         elif live["passed"] and not cand["passed"]:
             now_fail.append(cand["name"])
 
+    failures = sum(bool(r["baseline_error"] or r["patched_error"]) for r in results)
     out = {
+        "compared": len(results) - failures,
+        "errors": failures,
         "language": fmt.language,
         "formatter": fmt.id,
         "clang_version": version,
@@ -909,13 +978,15 @@ class MatrixShadow(BaseModel):
     formatter: str = "clang-format"
 
 
-class MatrixRequest(BaseModel):
+class MatrixRequest(SuiteRequest):
     # The matrix axis is a formatter's installed versions (+ shadow configs).
     language: str = "cpp"
     formatter: str | None = None
     # Ad-hoc, *unpublished* shadow configs to include as extra columns, so a
     # draft shadow shows in the matrix before it's published.
-    shadows: list[MatrixShadow] | None = None
+    shadows: list[MatrixShadow] | None = Field(default=None, max_length=100)
+    overrides: dict[str, str] = Field(default_factory=dict)
+    hidden_shadows: list[str] = Field(default_factory=list)
 
 
 def _version_key(v: str):
@@ -923,14 +994,12 @@ def _version_key(v: str):
 
 
 @app.post("/api/tests/matrix")
-def api_tests_matrix(body: MatrixRequest):
-    """Run every test of a language against every installed version of a formatter
-    (+ its shadow configs) and return a tests × versions grid."""
-    fmt = _resolve_request(body.formatter, body.language)
-    if fmt is None:
-        return JSONResponse({"error": "unknown formatter/language"}, status_code=400)
-    lang = fmt.language
-    test_list = [t for t in tests.list() if t["language"] == lang]
+async def api_tests_matrix(request: Request, body: MatrixRequest):
+    return await batches.execute(request, _matrix_suite, body)
+
+
+@catalog_locked
+def _matrix_columns(fmt, body: MatrixRequest):
     mgr = version_mgrs.get(fmt.id)
 
     # Column specs: (col_id, binary, config). Installed versions first, then
@@ -944,21 +1013,20 @@ def api_tests_matrix(body: MatrixRequest):
     shadow_meta: dict[str, dict] = {}
     if fmt.versioned and mgr:
         for s in shadows.list():
-            if s.get("formatter", "clang-format") != fmt.id:
+            if s["id"] in body.hidden_shadows or s.get("formatter", "clang-format") != fmt.id:
                 continue
             shadow_meta[s["id"]] = s
             cfg = configs.current(_ensure_config(fmt.id, s["id"]))
-            col_specs.append((s["id"], _formatter_bin(fmt.id, s["id"]), cfg))
+            col_specs.append((s["id"], mgr.get_binary(s["base"]), cfg))
         for s in body.shadows or []:
-            if s.id in shadow_meta:
-                continue
             if (
-                s.formatter != fmt.id
+                s.id in shadow_meta
+                or s.formatter != fmt.id
                 or not s.id.startswith("shadow-")
                 or LABEL_RE.fullmatch(s.id) is None
             ):
                 return JSONResponse({"error": "invalid draft shadow"}, status_code=400)
-            if mgr.get_binary(s.base) is None:
+            if not s.base or mgr.get_binary(s.base) is None:
                 return JSONResponse(
                     {"error": f"base {fmt.label} {s.base} is not installed"},
                     status_code=400,
@@ -966,14 +1034,31 @@ def api_tests_matrix(body: MatrixRequest):
             shadow_meta[s.id] = {"id": s.id, "base": s.base, "name": s.name}
             col_specs.append((s.id, mgr.get_binary(s.base), s.content))
 
+    return col_specs, shadow_meta
+
+
+def _matrix_suite(body: MatrixRequest):
+    """Run every test of a language against every installed version of a formatter
+    (+ its shadow configs) and return a tests × versions grid."""
+    fmt = _resolve_request(body.formatter, body.language)
+    if fmt is None:
+        return JSONResponse({"error": "unknown formatter/language"}, status_code=400)
+    lang = fmt.language
+    test_list = body.snapshot(lang)
+    columns = _matrix_columns(fmt, body)
+    if isinstance(columns, JSONResponse):
+        return columns
+    col_specs, shadow_meta = columns
+    if len(col_specs) * len(test_list) > batches.MAX_CASES:
+        raise batches.BatchLimit("Matrix exceeds 2,000 formatter calls")
     cols = [c[0] for c in col_specs]
     per_version: dict[str, dict] = {}
     for col_id, binary, cfg in col_specs:
         if binary is None:
             continue
-        res = run_all(tests, language=lang, formatter=fmt.id, binary=binary, config=cfg)
+        res = run_all(test_list, fmt.id, binary, body.overrides.get(col_id, cfg))
         per_version[col_id] = {
-            r["id"]: {"status": r["status"], "passed": r["passed"]}
+            r["id"]: {field: r[field] for field in ("status", "passed", "actual", "error")}
             for r in res["results"]
         }
     shadow_list = list(shadow_meta.values())
@@ -987,6 +1072,7 @@ def api_tests_matrix(body: MatrixRequest):
                 "id": t["id"],
                 "name": t["name"],
                 "muted": t["muted"],
+                "expected": t["expected"],
                 "cells": cells,
                 "muted_passes_somewhere": bool(t["muted"] and passed_on),
             }
@@ -1007,6 +1093,7 @@ def serve_ruff_config():
 
 
 class ConfigBody(BaseModel):
+    expected_seq: int | None = None
     content: str
     # which version's config to write (versioned formatters; default when omitted)
     version: str | None = None
@@ -1022,21 +1109,25 @@ class RollbackBody(BaseModel):
 
 
 @app.get("/api/config/{key}")
+@catalog_locked
 def api_get_config(key: str, version: str | None = None):
     """`key` is a formatter id (or a legacy language: cpp/python)."""
     fmt, ck, err = _config_target(key, version)
     if err:
         return err
+    content, head = configs.snapshot(ck)
     return {
         "language": fmt.language,
         "formatter": fmt.id,
         "version": _resolved_version(fmt, version),
         "filename": fmt.config.filename.lstrip(".") if fmt.config else None,
-        "content": configs.current(ck),
+        "content": content,
+        "head": head,
     }
 
 
 @app.put("/api/config/{key}")
+@catalog_locked
 def api_put_config(key: str, body: ConfigBody):
     """Record the config as a new version (and materialize it for the formatter)."""
     blocked = _publish_blocked()
@@ -1045,16 +1136,15 @@ def api_put_config(key: str, body: ConfigBody):
     fmt, ck, err = _config_target(key, body.version)
     if err:
         return err
-    try:
-        result = configs.record(
-            ck, body.content, author=body.author or "", message=body.message or ""
-        )
-    except OSError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+    result = configs.record(
+        ck, body.content, author=body.author or "", message=body.message or "",
+        expected_seq=body.expected_seq,
+    )
     return {"ok": True, "version": _resolved_version(fmt, body.version), **result}
 
 
 @app.get("/api/config/{key}/history")
+@catalog_locked
 def api_config_history(key: str, version: str | None = None):
     fmt, ck, err = _config_target(key, version)
     if err:
@@ -1069,6 +1159,7 @@ def api_config_history(key: str, version: str | None = None):
 
 
 @app.get("/api/config/{key}/history/{seq}")
+@catalog_locked
 def api_config_version(key: str, seq: int, version: str | None = None):
     fmt, ck, err = _config_target(key, version)
     if err:
@@ -1086,6 +1177,7 @@ def api_config_version(key: str, seq: int, version: str | None = None):
 
 
 @app.post("/api/config/{key}/rollback")
+@catalog_locked
 def api_config_rollback(key: str, body: RollbackBody):
     blocked = _publish_blocked()
     if blocked:

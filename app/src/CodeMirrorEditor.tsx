@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useMemo } from 'react'
+import { useCallback, useEffect, useRef, useMemo, useState } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import type { ReactCodeMirrorRef } from '@uiw/react-codemirror'
 import { EditorView } from '@codemirror/view'
@@ -103,14 +103,20 @@ export default function CodeMirrorEditor({
   // Create one diff field per editor instance (stable across re-renders)
   const diffExtension = useMemo(() => createDiffExtension(), [])
 
-  // Stable extensions array — only rebuilds when language changes. The syntax
-  // extension is resolved from the bundled language table (plaintext if unknown).
+  // Keep the editor usable as plain text while its syntax parser loads.
+  const [syntax, setSyntax] = useState<{ language: string; extension: Extension }>()
+  useEffect(() => {
+    let active = true
+    LANGUAGE_DEFS[language]?.cm().then((extension) => {
+      if (active) setSyntax({ language, extension })
+    }).catch(() => { /* syntax support is optional when offline */ })
+    return () => { active = false }
+  }, [language])
   const extensions = useMemo<Extension[]>(() => {
-    const def = LANGUAGE_DEFS[language]
-    const exts: Extension[] = def ? [def.cm()] : []
+    const exts: Extension[] = syntax?.language === language ? [syntax.extension] : []
     if (hasDiff) exts.push(diffExtension)
     return exts
-  }, [language, hasDiff, diffExtension])
+  }, [language, syntax, hasDiff, diffExtension])
 
   const dispatchDiff = useCallback(
     (view: EditorView) => {

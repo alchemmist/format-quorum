@@ -35,7 +35,10 @@ import urllib.request
 import urllib.parse
 import venv
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from pathlib import Path
+
+from persistence import atomic_write_text
 
 # Strictly three dot-separated numbers, e.g. 22.1.5.
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -72,6 +75,8 @@ def _download(url: str, dst: Path) -> None:
             shutil.copyfileobj(resp, fh)
 
 
+# Built-in tools are fixed for the process lifetime; seven parsers share Prettier.
+@lru_cache(maxsize=32)
 def _probe_version(binary: str) -> str | None:
     """Run ``<binary> --version`` and return the first X.Y.Z it prints, or None."""
     try:
@@ -534,16 +539,23 @@ class VersionManager:
         seen: set[str] = set()
         return [v for v in found if not (v in seen or seen.add(v))]
 
+    def default_version(self) -> str | None:
+        if self.base_version or not isinstance(self.strategy, UploadOnlyInstall):
+            return self.base_version
+        try:
+            selected = (self.dir / '.default').read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            selected = None
+        installed = self._installed()
+        if selected in installed:
+            return selected
+        # Pre-marker volumes and fallback after deleting the active upload.
+        return max(installed, key=lambda v: (self.dir / v).stat().st_mtime_ns, default=None)
+
     def get_binary(self, version: str | None) -> str | None:
-        """Resolve a version string to a binary path, or None."""
-        if not version:
-            if self.base_version:
-                return self.strategy.base_binary
-            # no system default (upload-only formatter): use the newest upload
-            installed = self._installed()
-            version = installed[-1] if installed else None
-            if version is None:
-                return None
+        version = version or self.default_version()
+        if not version or not LABEL_RE.fullmatch(version):
+            return None
         elif version == self.base_version:
             return self.strategy.base_binary
         bin_path = self.strategy.installed_binary(self.dir / version)
@@ -564,7 +576,7 @@ class VersionManager:
         suggestions = [v for v in pool if v not in installed]
         return {
             "versions": installed,
-            "default": self.base_version,
+            "default": self.default_version(),
             "installing": installing,
             "suggestions": suggestions,
         }
@@ -618,6 +630,7 @@ class VersionManager:
                 return False, error
             shutil.rmtree(target, ignore_errors=True)
             staging.rename(target)
+            atomic_write_text(self.dir / ".default", version_id)
             return True, None
         finally:
             with self._lock:
@@ -626,8 +639,10 @@ class VersionManager:
     def remove_version(self, version: str) -> tuple[bool, str | None]:
         if version == self.base_version:
             return False, "Cannot remove the built-in default version"
+        if not LABEL_RE.fullmatch(version):
+            return False, "Invalid version label"
         target = self.dir / version
         if self.strategy.installed_binary(target) is None:
             return False, "Version is not installed"
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(target)
         return True, None

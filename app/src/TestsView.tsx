@@ -15,6 +15,7 @@ import CodeMirrorEditor, { type Language } from './CodeMirrorEditor'
 import { languageLabel } from './languages'
 import { availableLanguages, useFormatters } from './formatters'
 import { getQueryParam, setQueryParam, testShareUrl } from './url'
+import { useRequest } from './useRequest'
 import { computeDiff } from './useDiff'
 import type { TestCase } from './types'
 import {
@@ -22,15 +23,13 @@ import {
   effectiveTests,
   addDraftTest,
   patchTest,
+  resolveTestConflict,
   removeTest as draftRemoveTest,
   newDraftId,
   formatOverrides,
 } from './draftStore'
 
 export type { TestCase } from './types'
-
-// match the backend's comparison: CRLF→LF, strip trailing newlines
-const norm = (s: string) => s.replace(/\r\n/g, '\n').replace(/\n+$/, '')
 
 interface RunResult {
   id: string
@@ -102,7 +101,9 @@ export default function TestsView({
 }: Props) {
   useFormatters() // re-render when the formatter registry loads (language options)
   const [serverTests, setServerTests] = useState<TestCase[]>([])
-  useDraft()
+  const [loaded, setLoaded] = useState(false)
+  const drafts = useDraft()
+  const runRequest = useRequest()
   // what the UI shows: server tests with the local draft overlaid
   const tests = effectiveTests(serverTests)
   const [results, setResults] = useState<Record<string, RunResult>>({})
@@ -128,10 +129,16 @@ export default function TestsView({
 
   useEffect(() => {
     let cancelled = false
+    setLoaded(false)
     fetch('/api/tests')
-      .then((res) => res.json())
+      .then(async (res) => {
+        const body = await res.json()
+        if (!res.ok) throw new Error(body.error ?? 'Cannot load tests')
+        return body
+      })
       .then((data) => {
         if (cancelled) return
+        setLoaded(true)
         setServerTests(data)
         setResults({})
       })
@@ -206,80 +213,55 @@ export default function TestsView({
     [langTests, statusFilter, results],
   )
 
-  // run a test client-side: format its input against the effective config
-  // (local draft if any, else the server's) and compare to the expected output.
-  const formatAndCompare = useCallback(
-    async (test: TestCase): Promise<RunResult> => {
-      try {
-        // run against the selected formatter + version + any local draft config
-        // (incl. a shadow config); the server uses the published config otherwise.
-        // All visible tests are of `language`, which `formatter` formats.
-        const res = await fetch('/api/format', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            code: test.input,
-            language: test.language,
-            ...formatOverrides(formatter || language, versionByFmt[formatter]),
-          }),
-        })
-        const data = await res.json()
-        if (!res.ok) {
-          return { id: test.id, passed: false, actual: '', error: data.error ?? 'Format failed' }
-        }
-        return {
-          id: test.id,
-          passed: norm(data.formatted) === norm(test.expected),
-          actual: data.formatted,
-          error: null,
-        }
-      } catch (e) {
-        return { id: test.id, passed: false, actual: '', error: String(e) }
-      }
-    },
-    [formatter, language, versionByFmt],
-  )
+  const version = versionByFmt[formatter]
+  useEffect(() => {
+    runRequest.cancel()
+    setRunning(false)
+    setRunningId(null)
+    setResults({})
+  }, [runRequest, formatter, language, version, drafts, serverTests, refreshKey])
 
-  const runAll = useCallback(async () => {
-    setRunning(true)
+  // Use the server's comparison rules for single and batch runs alike, but
+  // send the visible snapshot so unpublished tests and edits participate.
+  const run = async (test?: TestCase) => {
+    const signal = runRequest.start()
+    setRunning(!test)
+    setRunningId(test?.id ?? null)
     setError(null)
     try {
-      const rs = await Promise.all(langTests.map(formatAndCompare))
-      setResults((prev) => {
-        const next = { ...prev }
-        for (const r of rs) next[r.id] = r
-        return next
+      const response = await fetch('/api/tests/run', {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language, ...formatOverrides(formatter || language, version),
+          cases: test ? [test] : langTests }),
       })
+      const data = await response.json()
+      if (signal.aborted) return
+      if (!response.ok) throw new Error(data.error ?? 'Test run failed')
+      const rows: RunResult[] = data.results
+      setResults((prev) => ({ ...(test ? prev : {}), ...Object.fromEntries(rows.map((r) => [r.id, r])) }))
+      if (test) setExpanded((prev) => new Set(prev).add(test.id))
+    } catch (e) {
+      if (!signal.aborted) setError(String(e))
     } finally {
-      setRunning(false)
+      if (!signal.aborted) {
+        setRunning(false)
+        setRunningId(null)
+      }
     }
-  }, [langTests, formatAndCompare])
-
-  // run a single test against the selected version + effective config
-  const runOne = useCallback(
-    async (test: TestCase) => {
-      setRunningId(test.id)
-      setError(null)
-      const r = await formatAndCompare(test)
-      setResults((prev) => ({ ...prev, [test.id]: r }))
-      setExpanded((prev) => new Set(prev).add(test.id))
-      setRunningId(null)
-    },
-    [formatAndCompare],
-  )
+  }
 
   const toggleMute = useCallback((test: TestCase) => {
-    patchTest(test.id, { muted: !test.muted })
+    patchTest(test.id, { revision: test.revision ?? 0, muted: !test.muted })
   }, [])
 
   const removeTest = useCallback((id: string) => {
-    draftRemoveTest(id)
+    draftRemoveTest(id, serverTests.find((t) => t.id === id)?.revision)
     setResults((prev) => {
       const next = { ...prev }
       delete next[id]
       return next
     })
-  }, [])
+  }, [serverTests])
 
   const toggleExpand = useCallback((id: string) => {
     setExpanded((prev) => {
@@ -310,6 +292,7 @@ export default function TestsView({
   const openEdit = useCallback((test: TestCase) => {
     setEditingId(test.id)
     setForm({
+      revision: test.revision ?? 0,
       name: test.name,
       language: test.language,
       input: test.input,
@@ -347,10 +330,19 @@ export default function TestsView({
     setDialogOpen(false)
   }, [editingId, removeTest])
 
+  const conflicts = loaded ? [...Object.keys(drafts.updated), ...drafts.deleted].flatMap((id) => {
+    const remote = serverTests.find((t) => t.id === id)
+    const patch = drafts.updated[id]
+    const revision = patch?.revision ?? drafts.deleteRevisions[id]
+    if (remote && (revision === undefined || revision === (remote.revision ?? 0))) return []
+    if (!remote && !patch) return []
+    return [{ id, remote, patch }]
+  }) : []
+
   return (
     <div className="tests-view">
       <div className="tests-toolbar">
-        <Button view="action" size="m" onClick={runAll} disabled={running}>
+        <Button view="action" size="m" onClick={() => run()} disabled={!loaded || running || runningId !== null}>
           {running ? (
             <span className="btn-spin">
               <Spin size="xs" />
@@ -404,6 +396,25 @@ export default function TestsView({
         </Text>
       )}
 
+      {conflicts.length > 0 && (
+        <section className="test-conflicts" aria-label="Publishing conflicts">
+          {conflicts.map(({ id, remote, patch }) => (
+            <details key={id}>
+              <summary>Review conflict: {remote?.name ?? patch?.name ?? id} · {remote ? 'changed' : 'removed'} on server</summary>
+              <div className="conflict-columns">
+                <pre>Published: {JSON.stringify(remote ?? null, null, 2)}</pre>
+                <pre>Local: {JSON.stringify(patch ?? 'Delete', null, 2)}</pre>
+              </div>
+              <Button size="s" onClick={() => resolveTestConflict(id)}>Discard this change</Button>{' '}
+              {(remote || (patch?.language && patch.name && patch.input !== undefined && patch.expected !== undefined)) && (
+                <Button size="s" onClick={() => resolveTestConflict(id, remote, true)}>
+                  {remote ? 'Rebase local change' : 'Recover as new test'}
+                </Button>
+              )}
+            </details>
+          ))}
+        </section>
+      )}
       <div className="tests-list">
         {visibleTests.length === 0 && (
           <Text color="secondary" className="tests-empty">
@@ -455,10 +466,10 @@ export default function TestsView({
                   view="flat"
                   size="s"
                   title="Run this test"
-                  disabled={runningId === test.id}
+                  disabled={running || runningId !== null}
                   onClick={(e) => {
                     e.stopPropagation()
-                    runOne(test)
+                    run(test)
                   }}
                 >
                   {runningId === test.id ? (

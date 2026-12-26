@@ -12,11 +12,10 @@ deploy (like shadow configs).
 
 from __future__ import annotations
 
-import json
 import threading
 from pathlib import Path
 
-from persistence import atomic_write_json
+from persistence import atomic_write_json, read_registry
 
 
 class CustomFormatterStore:
@@ -27,15 +26,12 @@ class CustomFormatterStore:
         self._load()
 
     def _load(self) -> None:
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                self._items = {d["id"]: d for d in data}
-            except Exception:  # noqa: BLE001 - a corrupt file shouldn't kill startup
-                self._items = {}
+        items = read_registry(self.path, ("id", "label", "language", "base"))
+        self._items = {item["id"]: item for item in items}
 
-    def _save(self) -> None:
-        atomic_write_json(self.path, list(self._items.values()), trailing_newline=False)
+    def _save(self, items: dict[str, dict]) -> None:
+        atomic_write_json(self.path, list(items.values()), trailing_newline=False)
+        self._items = items
 
     def list(self) -> list[dict]:
         return list(self._items.values())
@@ -46,14 +42,12 @@ class CustomFormatterStore:
     def upsert(self, formatter_id: str, label: str, language: str, base: str) -> dict:
         with self._lock:
             item = {"id": formatter_id, "label": label, "language": language, "base": base}
-            self._items[formatter_id] = item
-            self._save()
+            self._save({**self._items, formatter_id: item})
             return item
 
     def delete(self, formatter_id: str) -> bool:
         with self._lock:
             if formatter_id not in self._items:
                 return False
-            del self._items[formatter_id]
-            self._save()
+            self._save({k: v for k, v in self._items.items() if k != formatter_id})
             return True

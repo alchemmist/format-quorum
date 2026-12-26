@@ -26,15 +26,11 @@
     "@gravity-ui/icons": "^2.18.0",
     "@gravity-ui/uikit": "^7.40.0",
     "@uiw/react-codemirror": "^4.25.10",
-    "cors": "^2.8.6",
-    "express": "^5.2.1",
     "react": "^19.2.6",
     "react-dom": "^19.2.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/cors": "^2.8.19",
-    "@types/express": "^5.0.6",
     "@types/node": "^24.12.3",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
